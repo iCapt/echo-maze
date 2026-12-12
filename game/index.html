@@ -1,0 +1,1260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ECHO MAZE — A living labyrinth that reveals itself as you explore</title>
+<style>
+  html,body{margin:0;padding:0;background:#06121c;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font-family:Verdana,Geneva,sans-serif}
+  canvas{display:block;max-width:100vw;max-height:100vh;background:#0a1e2e;box-shadow:0 0 40px #000;touch-action:none}
+  @media (orientation:portrait) and (max-width:700px){
+    body::after{content:"Rotate your device — ECHO MAZE is a landscape map game.";
+      position:fixed;left:16px;right:16px;bottom:28px;padding:14px;border-radius:10px;
+      background:#10293d;color:#eaf6ff;font-size:17px;text-align:center}
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="800" tabindex="0" aria-label="Echo Maze game"></canvas>
+<script id="echo-core">
+"use strict";
+/* ECHO MAZE core: pure simulation. No DOM, no network, no ambient randomness.
+   Every designer number lives in CONFIG; HUD, scorecard, dossier and the
+   verify-counts script all read from this one object. */
+const CONFIG = {
+  title: "ECHO MAZE",
+  headline: "A living labyrinth that reveals itself as you explore",
+  tagline: "Echo Pulse reveals. Cartographer proves.",
+  defaultSeed: 20261212,
+  shotSeed: 20261212,
+  candidatesPerMaze: 16,
+  generators: [
+    { id:"dfs",  name:"Winding Paths", character:"long twisting corridors, deep dead ends", braid:0.06, ideal:{sol:0.34,dead:0.10,junc:0.11} },
+    { id:"prim", name:"Branching Paths", character:"many crossroads, short loops, open choices", braid:0.10, ideal:{sol:0.12,dead:0.24,junc:0.26} }
+  ],
+  levels: [
+    { id:"orientation", name:"Orientation", w:17, h:13, torch:3, parTime:75,  parSteps:46,
+      decision:"learn the map: wide light, generous Echo Pulses",
+      tools:{ pulse:{charges:5,radius:6,cost:40},  hint:{charges:3,cells:8,cost:120},  flare:{charges:3,radius:3,cost:60} } },
+    { id:"uncertainty", name:"Uncertainty", w:23, h:17, torch:2, parTime:130,
+      decision:"trust your notes: narrow light, scarce route help",
+      tools:{ pulse:{charges:4,radius:5,cost:40},  hint:{charges:2,cells:8,cost:120},  flare:{charges:3,radius:3,cost:60} } },
+    { id:"pressure", name:"Pressure", w:29, h:21, torch:2, parTime:200,
+      decision:"spend or wander: fewest tools, longest route",
+      tools:{ pulse:{charges:3,radius:4,cost:40},  hint:{charges:1,cells:10,cost:120}, flare:{charges:2,radius:3,cost:60} } }
+  ],
+  tools: [
+    { id:"pulse", name:"Echo Pulse", key:"SPACE", benefit:"Reveal nearby corridors" },
+    { id:"hint",  name:"Route Hint", key:"H",    benefit:"Light the next true steps" },
+    { id:"flare", name:"Exit Flare", key:"F",  benefit:"Mark EXIT + show direction" }
+  ],
+  annotations: [
+    { id:"safe", name:"Safe route", mark:"S", color:"#39d98a" },
+    { id:"dead", name:"Dead end", mark:"X", color:"#ff6b6b" },
+    { id:"junction", name:"Crossroads", mark:"J", color:"#ffd166" }
+  ],
+  scoring: [
+    { id:"speed", name:"Speed", weight:35, note:"finish near the target time" },
+    { id:"efficiency", name:"Efficient steps", weight:25, note:"your steps vs the shortest route" },
+    { id:"exploration", name:"Exploration", weight:20, note:"unique cells only, revisits never count" },
+    { id:"cartography", name:"Your map", weight:20, note:"real route + progress + start-to-exit link" }
+  ],
+  grades: [
+    { grade:"S", min:760 }, { grade:"A", min:640 }, { grade:"B", min:500 },
+    { grade:"C", min:360 }, { grade:"D", min:0 }
+  ],
+  historyRows: 10,
+  feats: [
+    { id:"first-escape", name:"First Escape", desc:"reach the exit", metric:"won", op:">=", value:1 },
+    { id:"swift", name:"Swift Exit", desc:"speed score 70+", metric:"speedScore", op:">=", value:70 },
+    { id:"lightning", name:"Lightning", desc:"speed score 90+", metric:"speedScore", op:">=", value:90 },
+    { id:"efficient", name:"Efficient Path", desc:"efficiency 80+", metric:"efficiencyScore", op:">=", value:80 },
+    { id:"near-perfect", name:"Near-Perfect Path", desc:"efficiency 95+", metric:"efficiencyScore", op:">=", value:95 },
+    { id:"explorer", name:"Explorer", desc:"explore 50% unique cells", metric:"exploredPct", op:">=", value:50 },
+    { id:"deep-explorer", name:"Deep Explorer", desc:"explore 75% unique cells", metric:"exploredPct", op:">=", value:75 },
+    { id:"full-survey", name:"Full Survey", desc:"explore 90% unique cells", metric:"exploredPct", op:">=", value:90 },
+    { id:"cartographer", name:"Cartographer", desc:"map accuracy 60%+", metric:"accuracy", op:">=", value:60 },
+    { id:"master-cartographer", name:"Master Cartographer", desc:"map accuracy 85%+", metric:"accuracy", op:">=", value:85 },
+    { id:"route-planner", name:"Route Planner", desc:"draw 10+ route cells", metric:"routeCells", op:">=", value:10 },
+    { id:"long-hypothesis", name:"Long Hypothesis", desc:"draw 25+ route cells", metric:"routeCells", op:">=", value:25 },
+    { id:"annotator", name:"Annotator", desc:"place 3+ annotations", metric:"annotations", op:">=", value:3 },
+    { id:"field-notes", name:"Field Notes", desc:"place 8+ annotations", metric:"annotations", op:">=", value:8 },
+    { id:"dead-end-scout", name:"Dead-End Scout", desc:"mark 2 true dead ends", metric:"correctDead", op:">=", value:2 },
+    { id:"junction-marker", name:"Crossroads Marker", desc:"mark 2 true crossroads", metric:"correctJunction", op:">=", value:2 },
+    { id:"safe-marker", name:"Safe-Path Marker", desc:"mark 3 true safe cells", metric:"correctSafe", op:">=", value:3 },
+    { id:"echo-listener", name:"Echo Listener", desc:"fire 1 Echo Pulse", metric:"pulsesUsed", op:">=", value:1 },
+    { id:"echo-master", name:"Echo Master", desc:"fire 3 Echo Pulses", metric:"pulsesUsed", op:">=", value:3 },
+    { id:"no-tool", name:"No-Tool Run", desc:"win using zero tools", metric:"noToolWon", op:">=", value:1 },
+    { id:"uncertainty-survivor", name:"Uncertainty Survivor", desc:"win Uncertainty or harder", metric:"wonLevel", op:">=", value:1 },
+    { id:"pressure-survivor", name:"Pressure Survivor", desc:"win Pressure", metric:"wonLevel", op:">=", value:2 },
+    { id:"grade-a", name:"Grade A Run", desc:"score 640+", metric:"total", op:">=", value:640 },
+    { id:"grade-s", name:"Grade S Run", desc:"score 760+", metric:"total", op:">=", value:760 }
+  ]
+};
+function countedSystems(cfg){
+  cfg = cfg || CONFIG;
+  const toolConfigs = cfg.tools.length * cfg.levels.length;
+  const leaderboards = cfg.levels.length * cfg.generators.length;
+  const rows = [
+    ["Generators", cfg.generators.length],
+    ["Named levels", cfg.levels.length],
+    ["Tool configurations (3 tools x 3 levels)", toolConfigs],
+    ["Annotation types", cfg.annotations.length],
+    ["Score components", cfg.scoring.length],
+    ["Grades", cfg.grades.length],
+    ["Feats", cfg.feats.length],
+    ["Leaderboard boards (levels x generators)", leaderboards],
+    ["Attempt history rows", cfg.historyRows]
+  ];
+  return { rows, total: rows.reduce((a,r)=>a+r[1],0) };
+}
+/* Seeded RNG (mulberry32). Same seed + same choices = same maze, always. */
+function mulberry32(seed){
+  let a = seed >>> 0;
+  return function(){
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const DIRS = [ {dx:0,dy:-1,wall:1,opp:4}, {dx:1,dy:0,wall:2,opp:8},
+               {dx:0,dy:1,wall:4,opp:1},  {dx:-1,dy:0,wall:8,opp:2} ];
+function idx(w,x,y){ return y*w+x; }
+function neighbors(maze, cell){
+  const x = cell % maze.w, y = (cell / maze.w) | 0, out = [];
+  for (const d of DIRS){
+    if (maze.walls[cell] & d.wall) continue;
+    const nx = x + d.dx, ny = y + d.dy;
+    if (nx < 0 || ny < 0 || nx >= maze.w || ny >= maze.h) continue;
+    out.push(idx(maze.w,nx,ny));
+  }
+  return out;
+}
+function bfs(maze, from){
+  const dist = new Array(maze.w*maze.h).fill(-1), prev = new Array(maze.w*maze.h).fill(-1);
+  const q = [from]; dist[from] = 0;
+  for (let head=0; head<q.length; head++){
+    const c = q[head];
+    for (const n of neighbors(maze,c)) if (dist[n] < 0){ dist[n]=dist[c]+1; prev[n]=c; q.push(n); }
+  }
+  return { dist, prev };
+}
+function pathTo(b, from, to){
+  if (b.dist[to] < 0) return [];
+  const path = []; let c = to;
+  while (c !== -1){ path.push(c); if (c === from) break; c = b.prev[c]; }
+  return path.reverse();
+}
+function genDFS(w,h,rng){
+  const walls = new Array(w*h).fill(15), seen = new Array(w*h).fill(false);
+  const stack = [0]; seen[0] = true;
+  while (stack.length){
+    const c = stack[stack.length-1], x = c%w, y = (c/w)|0, opts = [];
+    for (const d of DIRS){
+      const nx=x+d.dx, ny=y+d.dy;
+      if (nx<0||ny<0||nx>=w||ny>=h) continue;
+      const n = idx(w,nx,ny);
+      if (!seen[n]) opts.push({n,d});
+    }
+    if (!opts.length){ stack.pop(); continue; }
+    const pick = opts[(rng()*opts.length)|0];
+    walls[c] &= ~pick.d.wall; walls[pick.n] &= ~pick.d.opp;
+    seen[pick.n] = true; stack.push(pick.n);
+  }
+  return walls;
+}
+function genPrim(w,h,rng){
+  const walls = new Array(w*h).fill(15), inTree = new Array(w*h).fill(false);
+  const frontier = [];
+  function addFrontier(c){
+    const x=c%w, y=(c/w)|0;
+    for (const d of DIRS){
+      const nx=x+d.dx, ny=y+d.dy;
+      if (nx<0||ny<0||nx>=w||ny>=h) continue;
+      const n = idx(w,nx,ny);
+      if (!inTree[n]) frontier.push({from:c,to:n,d});
+    }
+  }
+  inTree[0]=true; addFrontier(0);
+  while (frontier.length){
+    const i = (rng()*frontier.length)|0, e = frontier.splice(i,1)[0];
+    if (inTree[e.to]) continue;
+    walls[e.from] &= ~e.d.wall; walls[e.to] &= ~e.d.opp;
+    inTree[e.to]=true; addFrontier(e.to);
+  }
+  return walls;
+}
+function braid(walls,w,h,rng,amount){
+  /* Open a few dead ends into loops: alternate valid routes exist, so a
+     non-shortest hypothesis can still be a true route. */
+  for (let c=0;c<w*h;c++){
+    const open = DIRS.filter(d=>!(walls[c]&d.wall)).length;
+    if (open !== 1 || rng() > amount) continue;
+    const x=c%w, y=(c/w)|0, opts=[];
+    for (const d of DIRS){
+      if (!(walls[c]&d.wall)) continue;
+      const nx=x+d.dx, ny=y+d.dy;
+      if (nx<0||ny<0||nx>=w||ny>=h) continue;
+      opts.push({n:idx(w,nx,ny),d});
+    }
+    if (!opts.length) continue;
+    const pick = opts[(rng()*opts.length)|0];
+    walls[c] &= ~pick.d.wall; walls[pick.n] &= ~pick.d.opp;
+  }
+}
+function mazeMetrics(maze){
+  const b = bfs(maze, maze.start);
+  const solution = pathTo(b, maze.start, maze.exit);
+  let dead=0, junctions=0, reached=0;
+  for (let c=0;c<maze.w*maze.h;c++){
+    if (b.dist[c] >= 0) reached++;
+    const deg = neighbors(maze,c).length;
+    if (deg === 1 && c !== maze.start && c !== maze.exit) dead++;
+    if (deg >= 3) junctions++;
+  }
+  const cells = maze.w*maze.h;
+  return { cells, reached, solvable: b.dist[maze.exit] >= 0 && reached === cells,
+    solutionLength: solution.length-1, solution,
+    deadEnds: dead, junctions,
+    deadRatio: dead/cells, junctionRatio: junctions/cells,
+    solutionRatio: (solution.length-1)/cells };
+}
+function qualityScore(m, gen){
+  /* Exploration + balance, beyond mere solvability. Each generator has its
+     own honest ideal profile in CONFIG (DFS winds long, Prim branches
+     short); a candidate is judged against its own character. */
+  const ideal = (gen && gen.ideal) || {sol:0.30,dead:0.16,junc:0.20};
+  const solPart = Math.max(0, 1 - Math.abs(m.solutionRatio-ideal.sol)/0.22);
+  const deadPart = Math.max(0, 1 - Math.abs(m.deadRatio-ideal.dead)/0.14);
+  const juncPart = Math.max(0, 1 - Math.abs(m.junctionRatio-ideal.junc)/0.14);
+  return Math.round(100*(0.5*solPart + 0.25*deadPart + 0.25*juncPart));
+}
+function buildCandidate(genId, level, seed){
+  const gen = CONFIG.generators.find(g=>g.id===genId) || CONFIG.generators[0];
+  const rng = mulberry32(seed);
+  const walls = gen.id === "prim" ? genPrim(level.w,level.h,rng) : genDFS(level.w,level.h,rng);
+  braid(walls, level.w, level.h, rng, gen.braid);
+  const maze = { w:level.w, h:level.h, walls, start:0, exit:level.w*level.h-1, seed, genId:gen.id };
+  const b = bfs(maze, 0);
+  let far = 0;
+  for (let c=0;c<level.w*level.h;c++) if (b.dist[c] > b.dist[far]) far = c;
+  maze.exit = far;
+  maze.metrics = mazeMetrics(maze);
+  maze.quality = qualityScore(maze.metrics, gen);
+  return maze;
+}
+function generateMaze(genId, levelIdx, seed){
+  /* Solution-length selection: generate seeded candidates, keep the first
+     inside the quality band; otherwise the best-scoring candidate. The
+     chosen maze is a pure function of (generator, level, seed). */
+  const level = CONFIG.levels[levelIdx];
+  let best = null, tried = 0;
+  for (let i=0;i<CONFIG.candidatesPerMaze;i++){
+    const cand = buildCandidate(genId, level, (seed + i*7919) >>> 0);
+    tried++;
+    if (!cand.metrics.solvable) continue;
+    if (!best || cand.quality > best.quality) best = cand;
+    if (cand.quality >= 72 && cand.metrics.solutionRatio >= 0.20) { best = cand; break; }
+  }
+  best.levelIdx = levelIdx; best.seed = seed; best.candidatesTried = tried;
+  return best;
+}
+/* Cells that lie on some start-exit route: iteratively prune dead-end
+   leaves (never start/exit). What remains is the true route core. */
+function routeCore(maze){
+  const alive = new Array(maze.w*maze.h).fill(true);
+  let changed = true;
+  while (changed){
+    changed = false;
+    for (let c=0;c<maze.w*maze.h;c++){
+      if (!alive[c] || c===maze.start || c===maze.exit) continue;
+      const deg = neighbors(maze,c).filter(n=>alive[n]).length;
+      if (deg <= 1){ alive[c]=false; changed=true; }
+    }
+  }
+  return alive;
+}
+function cartography(maze, route, annotations){
+  const core = routeCore(maze);
+  const shortest = new Set(maze.metrics.solution);
+  const inRange = c => Number.isInteger(c) && c >= 0 && c < maze.w*maze.h;
+  const routeSet = new Set((route||[]).filter(inRange));
+  let correctDead=0, correctJunction=0, correctSafe=0, annTotal=0, annCorrect=0;
+  for (const [cellStr,type] of Object.entries(annotations||{})){
+    const cell = Number(cellStr);
+    if (!inRange(cell)) continue;
+    const deg = neighbors(maze,cell).length;
+    annTotal++;
+    let ok = false;
+    if (type==="dead"){ ok = deg===1 && cell!==maze.start && cell!==maze.exit; if (ok) correctDead++; }
+    if (type==="junction"){ ok = deg>=3; if (ok) correctJunction++; }
+    if (type==="safe"){ ok = core[cell] && cell!==maze.start && cell!==maze.exit; if (ok) correctSafe++; }
+    if (ok) annCorrect++;
+  }
+  const annScore = annTotal ? annCorrect/annTotal : 0;
+  let routeScore = 0, precision=0, coverage=0, connectivity=0;
+  if (routeSet.size){
+    let valid=0, covered=0;
+    for (const c of routeSet){ if (core[c]) valid++; if (shortest.has(c)) covered++; }
+    precision = valid/routeSet.size;
+    coverage = covered/Math.max(1,shortest.size);
+    /* Connectivity: share of the hypothesis in the component that touches
+       the start, plus reaching the exit. */
+    const seen = new Set(), stack = [];
+    if (routeSet.has(maze.start)) stack.push(maze.start);
+    else { for (const n of neighbors(maze,maze.start)) if (routeSet.has(n)) stack.push(n); }
+    while (stack.length){
+      const c = stack.pop();
+      if (seen.has(c) || !routeSet.has(c)) continue;
+      seen.add(c);
+      for (const n of neighbors(maze,c)) if (routeSet.has(n) && !seen.has(n)) stack.push(n);
+    }
+    connectivity = (seen.size/routeSet.size) * (routeSet.has(maze.exit) ? 1 : 0.35);
+    const distFromStart = bfs(maze, maze.start).dist;
+    let span = 0;
+    for (const c of routeSet) span = Math.max(span, distFromStart[c]/Math.max(1,distFromStart[maze.exit]));
+    /* Span gate: a tiny valid fragment near the start is not a route.
+       A valid alternate route that reaches the exit spans fully, so it
+       is not punished for differing from the shortest path. */
+    const lengthRatio = routeSet.size/Math.max(1,shortest.size);
+    /* Excess-length gate: a hypothesis may wander up to 1.4x the shortest
+       route for free (valid alternates survive), then decays quadratically.
+       Painting every cell is therefore not a route and cannot farm accuracy. */
+    const excessGate = Math.pow(clamp(1.4/Math.max(1,lengthRatio), 0, 1), 2);
+    /* Connectivity gate: scattered dots that never form a chain are not a
+       route, however many true cells they happen to touch. */
+    const connectivityGate = clamp(connectivity*1.4, 0, 1);
+    routeScore = (0.40*precision + 0.35*coverage + 0.25*connectivity) * clamp(span*1.4, 0, 1) * clamp(lengthRatio*1.6, 0, 1) * excessGate * connectivityGate;
+  }
+  let accuracy;
+  if (routeSet.size && annTotal) accuracy = 100*(0.75*routeScore + 0.25*annScore);
+  else if (routeSet.size) accuracy = 100*routeScore;
+  else if (annTotal) accuracy = 60*annScore;
+  else accuracy = 0;
+  return { accuracy: Math.round(accuracy*10)/10, precision, coverage, connectivity,
+    annScore, correctDead, correctJunction, correctSafe, annotations: annTotal };
+}
+function clamp(v,lo,hi){ return Math.max(lo, Math.min(hi, v)); }
+function scoreRun(input){
+  /* input: levelIdx, timeSec, steps, exploredUnique, cells, optimalSteps,
+     accuracy, toolPenalty (points on the 1000 scale), won */
+  const level = CONFIG.levels[input.levelIdx];
+  const speedScore = clamp(150*level.parTime/(level.parTime+Math.max(1,input.timeSec)), 0, 100);
+  const efficiencyScore = clamp(100*input.optimalSteps/Math.max(1,input.steps), 0, 100);
+  const exploredPct = clamp(100*Math.max(0,input.exploredUnique)/Math.max(1,input.cells), 0, 100);
+  const explorationScore = clamp(100*(exploredPct/85), 0, 100);
+  const cartographyScore = clamp(input.accuracy, 0, 100);
+  const parts = { speed:speedScore, efficiency:efficiencyScore,
+    exploration:explorationScore, cartography:cartographyScore };
+  let weighted = 0;
+  for (const s of CONFIG.scoring) weighted += parts[s.id]*s.weight/100;
+  const total = clamp(Math.round(weighted*10 - Math.max(0,input.toolPenalty||0)), 0, 1000);
+  const grade = (CONFIG.grades.find(g=>total>=g.min) || CONFIG.grades[CONFIG.grades.length-1]).grade;
+  return { parts, weighted, total, grade, exploredPct,
+    speedScore, efficiencyScore, explorationScore, cartographyScore };
+}
+function evaluateFeats(summary){
+  return CONFIG.feats.map(f=>{
+    const v = summary[f.metric] ?? 0;
+    const ok = f.op === ">=" ? v >= f.value : v <= f.value;
+    return { id:f.id, name:f.name, desc:f.desc, unlocked: !!ok, value:v };
+  });
+}
+function revealAround(maze, center, radius, set){
+  const cx = center % maze.w, cy = (center/maze.w)|0;
+  for (let y=Math.max(0,cy-radius); y<=Math.min(maze.h-1,cy+radius); y++)
+    for (let x=Math.max(0,cx-radius); x<=Math.min(maze.w-1,cx+radius); x++)
+      if (Math.hypot(x-cx,y-cy) <= radius+0.01) set.add(idx(maze.w,x,y));
+  return set;
+}
+/* Deterministic bots. They drive the same maze/score functions as a human
+   run; only the decision policy and pace differ. Used for the 3-style
+   score test, the ablation proof and the shot states. */
+function botRun(genId, levelIdx, seed, style){
+  const level = CONFIG.levels[levelIdx];
+  const maze = generateMaze(genId, levelIdx, seed);
+  const shortest = maze.metrics.solution;
+  const visited = new Set([maze.start]), known = new Set();
+  revealAround(maze, maze.start, level.torch, known);
+  let path = [], pulsesUsed=0, hintsUsed=0, flaresUsed=0, penalty=0;
+  let route = [], annotations = {}, pace = 0.5;
+  function walk(cells){
+    for (const c of cells){
+      path.push(c); visited.add(c);
+      revealAround(maze, c, level.torch, known);
+    }
+  }
+  if (style === "fast"){
+    pace = 0.32; walk(shortest.slice(1));
+  } else if (style === "strategist" || style === "informed"){
+    pace = 0.55;
+    const pulseEvery = Math.max(8, Math.floor(shortest.length/3));
+    shortest.slice(1).forEach((c,i)=>{
+      walk([c]);
+      if (i % pulseEvery === pulseEvery-1 && pulsesUsed < level.tools.pulse.charges){
+        pulsesUsed++; penalty += level.tools.pulse.cost;
+        revealAround(maze, c, level.tools.pulse.radius, known);
+      }
+    });
+    route = [...shortest.slice(0, Math.ceil(shortest.length*0.92)), maze.exit];
+    route.forEach((c,i)=>{ if (i%28===14) annotations[c]="safe"; });
+    for (const c of visited){
+      const deg = neighbors(maze,c).length;
+      if (deg===1 && c!==maze.start && c!==maze.exit && Object.keys(annotations).length<12) annotations[c]="dead";
+      else if (deg>=3 && Object.keys(annotations).length<12 && !annotations[c]) annotations[c]="junction";
+    }
+  } else { /* explorer / blind: depth-first search with visited memory only */
+    pace = 0.5;
+    const seen = new Set([maze.start]), stack=[maze.start], parent={};
+    let guard = 0;
+    while (stack.length && guard++ < maze.w*maze.h*4){
+      const c = stack[stack.length-1];
+      if (c === maze.exit) break;
+      if (style === "explorer" && visited.size/maze.metrics.cells >= 0.82){
+        const b = bfs(maze, c);
+        walk(pathTo(b, c, maze.exit).slice(1));
+        break;
+      }
+      const next = neighbors(maze,c).find(n=>!seen.has(n));
+      if (next === undefined){
+        stack.pop();
+        if (stack.length) walk([stack[stack.length-1]]);
+        continue;
+      }
+      seen.add(next); parent[next]=c; stack.push(next); walk([next]);
+    }
+    if (style === "explorer"){
+      const coreCells = routeCore(maze);
+      route = [...visited].filter(c=>coreCells[c]);
+      for (const c of visited){
+        const deg = neighbors(maze,c).length;
+        if (deg===1 && c!==maze.start && c!==maze.exit) annotations[c]="dead";
+        else if (deg>=3) annotations[c]="junction";
+      }
+    }
+  }
+  const steps = path.length;
+  const drawSec = (style==="strategist"||style==="informed") ? route.length*0.35 + Object.keys(annotations).length*1.2 : 0;
+  const timeSec = Math.round((steps*pace + drawSec)*10)/10;
+  const carto = cartography(maze, route, annotations);
+  const toolsUsed = pulsesUsed+hintsUsed+flaresUsed;
+  const score = scoreRun({ levelIdx, timeSec, steps, exploredUnique: visited.size,
+    cells: maze.metrics.cells, optimalSteps: maze.metrics.solutionLength,
+    accuracy: carto.accuracy, toolPenalty: penalty, won: path[path.length-1]===maze.exit });
+  const summary = { style, genId, levelIdx, seed, won: path[path.length-1]===maze.exit ? 1 : 0,
+    steps, timeSec, exploredUnique: visited.size, exploredPct: Math.round(score.exploredPct*10)/10,
+    knownCells: known.size, accuracy: carto.accuracy, routeCells: route.length,
+    annotations: carto.annotations, correctDead: carto.correctDead,
+    correctJunction: carto.correctJunction, correctSafe: carto.correctSafe,
+    pulsesUsed, hintsUsed, flaresUsed, toolsUsed, toolPenalty: penalty,
+    noToolWon: toolsUsed===0 && path[path.length-1]===maze.exit ? 1 : 0,
+    wonLevel: path[path.length-1]===maze.exit ? levelIdx : -1,
+    speedScore: Math.round(score.speedScore), efficiencyScore: Math.round(score.efficiencyScore),
+    total: score.total, grade: score.grade, parts: score.parts,
+    optimalSteps: maze.metrics.solutionLength, quality: maze.quality };
+  summary.feats = evaluateFeats(summary);
+  summary.featsUnlocked = summary.feats.filter(f=>f.unlocked).length;
+  return { maze, path, visited, known, route, annotations, summary };
+}
+const ECHO_CORE = { CONFIG, countedSystems, mulberry32, neighbors, bfs, pathTo,
+  generateMaze, buildCandidate, mazeMetrics, qualityScore, routeCore,
+  cartography, scoreRun, evaluateFeats, revealAround, botRun, clamp, idx };
+if (typeof globalThis !== "undefined") globalThis.ECHO_CORE = ECHO_CORE;
+</script>
+<script>
+"use strict";
+const C = window.ECHO_CORE, CFG = C.CONFIG;
+const canvas = document.getElementById("game"), ctx = canvas.getContext("2d");
+const W = 1280, H = 800;
+const params = new URLSearchParams(location.search);
+const shotMode = params.get("shot") || "";
+const COL = { bg:"#0a1e2e", panel:"#10293d", panel2:"#16334a", ink:"#eaf6ff", muted:"#9fc3d9",
+  amber:"#ffb347", gold:"#ffd166", mint:"#39d98a", coral:"#ff6b6b", cyan:"#4dd0e1",
+  wall:"#7fd4ff", route:"#d96bb8", floor:"#1e6b4a", floorDim:"#14303f", dark:"#081826" };
+let buttons = [];
+const state = {
+  screen:"menu", levelIdx:1, genIdx:0, seed:CFG.defaultSeed,
+  maze:null, player:0, visited:new Set(), knownDim:new Set(), steps:0,
+  mode:"move", annotations:{}, route:[], routeSet:new Set(),
+  charges:{pulse:0,hint:0,flare:0}, used:{pulse:0,hint:0,flare:0}, penalty:0,
+  hintPath:[], hintFrom:-1, flareCell:-1, pulseAnim:null, toolFx:null, message:"Choose a level and maze style, then start mapping.",
+  startedAt:0, elapsed:0, simTime:null, summary:null, history:[], best:{},
+  ablation:null, shotLabel:""
+};
+function level(){ return CFG.levels[state.levelIdx]; }
+function gen(){ return CFG.generators[state.genIdx]; }
+function fmtTime(s){ s=Math.max(0,Math.floor(s)); return Math.floor(s/60)+":"+String(s%60).padStart(2,"0"); }
+function elapsedNow(){
+  if (state.simTime !== null) return state.simTime;
+  if (state.screen==="play") return state.elapsed + (performance.now()-state.startedAt)/1000;
+  return state.elapsed;
+}
+function loadLocal(){
+  try{
+    const history = JSON.parse(localStorage.getItem("echoMazeHistory")||"[]");
+    const best = JSON.parse(localStorage.getItem("echoMazeBest")||"{}");
+    state.history = Array.isArray(history)
+      ? history.filter(h=>h && Number.isFinite(h.seed) && Number.isFinite(h.total)).slice(0,CFG.historyRows) : [];
+    state.best = best && typeof best==="object" && !Array.isArray(best) ? best : {};
+  }catch(e){ state.history=[]; state.best={}; }
+}
+function normalizeSeed(seed){
+  const n = Math.floor(Number(seed));
+  if (!Number.isFinite(n)) return CFG.defaultSeed;
+  return ((n % 1000000000) + 1000000000) % 1000000000;
+}
+function saveLocal(){
+  try{
+    localStorage.setItem("echoMazeHistory", JSON.stringify(state.history.slice(0,CFG.historyRows)));
+    localStorage.setItem("echoMazeBest", JSON.stringify(state.best));
+  }catch(e){}
+}
+function newRun(seed){
+  state.seed = normalizeSeed(seed); seed = state.seed;
+  state.maze = C.generateMaze(gen().id, state.levelIdx, seed);
+  state.player = state.maze.start;
+  state.visited = new Set([state.player]);
+  state.knownDim = new Set();
+  C.revealAround(state.maze, state.player, level().torch, state.knownDim);
+  state.steps = 0; state.mode = "move";
+  state.annotations = {}; state.route = []; state.routeSet = new Set();
+  state.charges = { pulse:level().tools.pulse.charges, hint:level().tools.hint.charges, flare:level().tools.flare.charges };
+  state.used = { pulse:0, hint:0, flare:0 }; state.penalty = 0;
+  state.hintPath = []; state.hintFrom = -1; state.flareCell = -1; state.pulseAnim = null; state.toolFx = null;
+  state.elapsed = 0; state.simTime = null; state.summary = null;
+  state.startedAt = performance.now();
+  state.screen = "play";
+  state.message = "Goal: reach EXIT. Explore, mark what you learn, draw the route you believe.";
+}
+function exploredPct(){ return state.maze ? 100*state.visited.size/state.maze.metrics.cells : 0; }
+function movePlayerTo(cell){
+  if (state.screen!=="play" || !state.maze) return false;
+  if (!C.neighbors(state.maze, state.player).includes(cell)) return false;
+  state.player = cell; state.steps++;
+  state.visited.add(cell);
+  C.revealAround(state.maze, cell, level().torch, state.knownDim);
+  if (state.hintPath.length && state.hintPath[0]===cell) state.hintPath.shift();
+  if (cell === state.maze.exit) finishRun();
+  return true;
+}
+function tryMove(dx,dy){
+  if (!state.maze) return;
+  const x=state.player%state.maze.w, y=(state.player/state.maze.w)|0;
+  const nx=x+dx, ny=y+dy;
+  if (nx<0||ny<0||nx>=state.maze.w||ny>=state.maze.h){ state.message="Wall. The labyrinth keeps its secrets."; return; }
+  if (!movePlayerTo(C.idx(state.maze.w,nx,ny))) state.message="Wall. Try a corridor, a pulse, or your map.";
+}
+function usePulse(){
+  if (state.screen!=="play") return;
+  const t = level().tools.pulse;
+  if (state.charges.pulse<=0){ state.message="No Echo Pulses left. Your map must carry you now."; return; }
+  const knownBefore = state.knownDim.size;
+  C.revealAround(state.maze, state.player, t.radius, state.knownDim);
+  if (state.knownDim.size === knownBefore){
+    state.message="Echo Pulse would reveal nothing new here — no charge spent. Move first."; return;
+  }
+  state.charges.pulse--; state.used.pulse++; state.penalty += t.cost;
+  state.pulseAnim = { cell:state.player, radius:t.radius, t: shotMode?0.55:0 };
+  state.toolFx = { kind:"pulse", cell:state.player, radius:t.radius, t:shotMode?0.55:0 };
+  state.message = "Echo Pulse revealed "+(state.knownDim.size-knownBefore)+" new corridors for "+t.cost+" pts — mark what changed.";
+}
+function useHint(){
+  if (state.screen!=="play") return;
+  const t = level().tools.hint;
+  if (state.charges.hint<=0){ state.message="No Route Hints left."; return; }
+  if (state.hintPath.length && state.hintFrom===state.player){
+    state.message="Route Hint already lit from here — no charge spent."; return;
+  }
+  state.charges.hint--; state.used.hint++; state.penalty += t.cost;
+  state.hintFrom = state.player;
+  const b = C.bfs(state.maze, state.player);
+  state.hintPath = C.pathTo(b, state.player, state.maze.exit).slice(1, 1+t.cells);
+  for (const c of state.hintPath) state.knownDim.add(c);
+  state.toolFx = { kind:"hint", cells:[...state.hintPath], t:shotMode?0.55:0 };
+  state.message = "Route Hint lit the next "+state.hintPath.length+" true steps for "+t.cost+" pts — follow the cyan trail.";
+}
+function useFlare(){
+  if (state.screen!=="play") return;
+  const t = level().tools.flare;
+  if (state.charges.flare<=0){ state.message="No Exit Flares left."; return; }
+  if (state.flareCell>=0){ state.message="Exit Flare already marks EXIT — no charge spent."; return; }
+  state.charges.flare--; state.used.flare++; state.penalty += t.cost;
+  state.flareCell = state.maze.exit;
+  C.revealAround(state.maze, state.maze.exit, t.radius, state.knownDim);
+  state.toolFx = { kind:"flare", cell:state.maze.exit, t:shotMode?0.55:0 };
+  state.message = "Exit Flare marked EXIT for "+t.cost+" pts — follow the gold direction beam.";
+}
+function finishRun(){
+  state.elapsed = elapsedNow();
+  const carto = C.cartography(state.maze, state.route, state.annotations);
+  const score = C.scoreRun({ levelIdx:state.levelIdx, timeSec:state.elapsed, steps:state.steps,
+    exploredUnique:state.visited.size, cells:state.maze.metrics.cells,
+    optimalSteps:state.maze.metrics.solutionLength, accuracy:carto.accuracy,
+    toolPenalty:state.penalty, won:true });
+  const toolsUsed = state.used.pulse+state.used.hint+state.used.flare;
+  const summary = { won:1, levelIdx:state.levelIdx, genId:gen().id, seed:state.seed,
+    timeSec:Math.round(state.elapsed*10)/10, steps:state.steps,
+    exploredPct:Math.round(score.exploredPct*10)/10, accuracy:carto.accuracy,
+    routeCells:state.route.length, annotations:carto.annotations,
+    correctDead:carto.correctDead, correctJunction:carto.correctJunction, correctSafe:carto.correctSafe,
+    pulsesUsed:state.used.pulse, hintsUsed:state.used.hint, flaresUsed:state.used.flare,
+    toolsUsed, toolPenalty:state.penalty, noToolWon:toolsUsed===0?1:0, wonLevel:state.levelIdx,
+    speedScore:Math.round(score.speedScore), efficiencyScore:Math.round(score.efficiencyScore),
+    total:score.total, grade:score.grade, parts:score.parts, carto,
+    optimalSteps:state.maze.metrics.solutionLength, quality:state.maze.quality };
+  summary.feats = C.evaluateFeats(summary);
+  summary.featsUnlocked = summary.feats.filter(f=>f.unlocked).length;
+  state.summary = summary;
+  state.screen = "win";
+  state.message = "Exit reached. Your map survived the labyrinth.";
+  if (!shotMode){
+    const key = level().id+"|"+gen().id;
+    if (!state.best[key] || summary.total > state.best[key].total)
+      state.best[key] = { total:summary.total, timeSec:summary.timeSec, grade:summary.grade, seed:state.seed };
+    state.history.unshift({ seed:state.seed, level:level().name, gen:gen().name,
+      timeSec:summary.timeSec, steps:summary.steps, total:summary.total, grade:summary.grade });
+    state.history = state.history.slice(0, CFG.historyRows);
+    saveLocal();
+  }
+}
+/* ---------- drawing helpers ---------- */
+function rr(x,y,w,h,r,fill,stroke){
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,r);
+  if (fill){ ctx.fillStyle=fill; ctx.fill(); }
+  if (stroke){ ctx.strokeStyle=stroke; ctx.lineWidth=1.5; ctx.stroke(); }
+}
+function text(str,x,y,size,color,align,weight){
+  ctx.fillStyle=color||COL.ink; ctx.font=(weight||"bold")+" "+size+"px Verdana,Geneva,sans-serif";
+  ctx.textAlign=align||"left"; ctx.textBaseline="middle"; ctx.fillText(str,x,y);
+}
+function button(x,y,w,h,label,action,opts){
+  opts=opts||{};
+  buttons.push({x,y,w,h,action,disabled:!!opts.disabled,onDisabled:opts.onDisabled});
+  rr(x,y,w,h,8, opts.active?"#0e5a44":(opts.disabled?"#122636":COL.panel2), opts.active?COL.mint:"#2c5a78");
+  text(label,x+w/2,y+h/2,opts.size||15,opts.disabled?"#6d8ca3":COL.ink,"center");
+}
+function heroCards(){
+  const cards = [
+    ["ECHO PULSE","Reveal the dark around you",COL.cyan],
+    ["CARTOGRAPHER","Mark notes · draw your believed route",COL.mint],
+    ["3 LEVELS","Orientation → Uncertainty → Pressure",COL.gold],
+    ["2 MAZE STYLES","Winding paths · Branching paths",COL.amber]];
+  const cw=(W-16-3*8)/4;
+  cards.forEach((c,i)=>{
+    const x=8+i*(cw+8);
+    rr(x,8,cw,54,10,i<2?"#12384a":"#0e2c42",i<2?c[2]:"#2c5a78");
+    text(c[0],x+cw/2,27,i<2?21:15,i<2?c[2]:"#a8bfd0","center");
+    text(c[1],x+cw/2,49,i<2?12.5:11,i<2?COL.ink:"#7d9db3","center","normal");
+  });
+}
+function header(dominant, dominantLabel, compact){
+  if (compact){
+    /* Gameplay header: one calm line. Hero cards live on menu/win/ablation;
+       during play the maze is the dominant element. */
+    text("ECHO MAZE",14,30,28,COL.ink,"left");
+    text("Reach EXIT  ·  Pulse reveals  ·  Map proves",238,30,17,COL.cyan,"left","normal");
+    if (dominant!==undefined){
+      text(dominant,W-14,24,22,"#c9a86a","right");
+      text(dominantLabel,W-14,44,10.5,"#7d9db3","right","normal");
+    }
+    return;
+  }
+  heroCards();
+  text("ECHO MAZE",14,88,34,COL.ink,"left");
+  text(CFG.headline,250,82,17,COL.cyan,"left","normal");
+  text(CFG.tagline+"  Reach EXIT, then let your map prove the run.",250,106,13.5,COL.muted,"left","normal");
+  if (dominant!==undefined){
+    text(dominant,W-14,88,25,"#c9a86a","right");
+    text(dominantLabel,W-14,110,10,"#7d9db3","right","normal");
+  }
+}
+function drawMazePanel(x,y,w,h,opts){
+  opts=opts||{};
+  const maze=state.maze; if(!maze) return;
+  rr(x,y,w,h,12,COL.dark,"#2c5a78");
+  ctx.save(); ctx.beginPath(); ctx.roundRect(x,y,w,h,12); ctx.clip();
+  const cell=Math.min((w-16)/maze.w,(h-16)/maze.h);
+  const ox=x+(w-cell*maze.w)/2, oy=y+(h-cell*maze.h)/2;
+  state._mazeGeom={ox,oy,cell};
+  const px=state.player%maze.w, py=(state.player/maze.w)|0;
+  const phase=shotMode?2.2:performance.now()/1000;
+  for(let cy=0;cy<maze.h;cy++)for(let cx=0;cx<maze.w;cx++){
+    const c=C.idx(maze.w,cx,cy), known=state.knownDim.has(c), vis=state.visited.has(c);
+    const d=Math.hypot(cx-px,cy-py), torch=d<=level().torch+0.01;
+    let fill=COL.dark;
+    if (known) fill=vis?COL.floor:COL.floorDim;
+    if (torch&&known) fill="#2a5a74";
+    ctx.fillStyle=fill; ctx.fillRect(ox+cx*cell+0.5,oy+cy*cell+0.5,cell-1,cell-1);
+    if (known){
+      const breathe=0.05+0.045*Math.sin(phase*2.2+(cx+cy)*0.55);
+      ctx.fillStyle=vis?"rgba(57,217,138,"+(breathe+0.05)+")":"rgba(77,208,225,"+breathe+")";
+      ctx.fillRect(ox+cx*cell+1,oy+cy*cell+1,cell-2,cell-2);
+    }
+    if (known){
+      ctx.strokeStyle=torch?"#aee6ff":COL.wall; ctx.lineWidth=Math.max(1.4,cell*0.09);
+      ctx.beginPath();
+      const X=ox+cx*cell,Y=oy+cy*cell,wall=maze.walls[c];
+      if(wall&1){ctx.moveTo(X,Y);ctx.lineTo(X+cell,Y);}
+      if(wall&2){ctx.moveTo(X+cell,Y);ctx.lineTo(X+cell,Y+cell);}
+      if(wall&4){ctx.moveTo(X,Y+cell);ctx.lineTo(X+cell,Y+cell);}
+      if(wall&8){ctx.moveTo(X,Y);ctx.lineTo(X,Y+cell);}
+      ctx.stroke();
+    }
+  }
+  /* route hypothesis */
+  if (state.route.length){
+    const routePath=()=>{ctx.beginPath();state.route.forEach((c,i)=>{
+      const cx=ox+(c%maze.w+0.5)*cell, cy=oy+(((c/maze.w)|0)+0.5)*cell;
+      if(i===0)ctx.moveTo(cx,cy);else ctx.lineTo(cx,cy);});};
+    ctx.strokeStyle="rgba(20,0,24,0.72)"; ctx.lineWidth=Math.max(3.6,cell*0.25); ctx.setLineDash([]); routePath(); ctx.stroke();
+    ctx.strokeStyle=COL.route; ctx.lineWidth=Math.max(2,cell*0.145); ctx.setLineDash([7,5]);
+    routePath(); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle="rgba(255,255,255,0.85)";
+    for(let i=12;i<state.route.length;i+=18){
+      const a=state.route[i-1], b=state.route[i];
+      const ax=ox+(a%maze.w+0.5)*cell, ay=oy+(((a/maze.w)|0)+0.5)*cell;
+      const bx=ox+(b%maze.w+0.5)*cell, by=oy+(((b/maze.w)|0)+0.5)*cell;
+      const ang=Math.atan2(by-ay,bx-ax);
+      ctx.beginPath(); ctx.moveTo(bx,by);
+      ctx.lineTo(bx-Math.cos(ang-0.45)*cell*0.27,by-Math.sin(ang-0.45)*cell*0.27);
+      ctx.lineTo(bx-Math.cos(ang+0.45)*cell*0.27,by-Math.sin(ang+0.45)*cell*0.27);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  /* hint path */
+  if(state.hintPath.length){
+    ctx.strokeStyle="#eaf6ff"; ctx.lineWidth=Math.max(4,cell*0.26); ctx.shadowColor=COL.cyan; ctx.shadowBlur=9;
+    ctx.setLineDash([3,5]); ctx.beginPath(); ctx.moveTo(ox+(px+0.5)*cell,oy+(py+0.5)*cell);
+    for(const c of state.hintPath)ctx.lineTo(ox+(c%maze.w+0.5)*cell,oy+(((c/maze.w)|0)+0.5)*cell);
+    ctx.stroke(); ctx.shadowBlur=0; ctx.setLineDash([]);
+  }
+  state.hintPath.forEach((c,i)=>{
+    const r=cell*(0.15+0.045*Math.sin(phase*5-i*0.7));
+    ctx.fillStyle=COL.cyan; ctx.beginPath();
+    ctx.arc(ox+(c%maze.w+0.5)*cell,oy+(((c/maze.w)|0)+0.5)*cell,r,0,7); ctx.fill();
+    ctx.strokeStyle="#eaf6ff"; ctx.lineWidth=1.2; ctx.stroke();
+  });
+  /* annotations */
+  for(const [cs,type] of Object.entries(state.annotations)){
+    const c=Number(cs), a=CFG.annotations.find(v=>v.id===type);
+    const ax=ox+(c%maze.w+0.5)*cell, ay=oy+(((c/maze.w)|0)+0.5)*cell;
+    ctx.fillStyle="rgba(6,18,28,0.88)"; ctx.beginPath(); ctx.arc(ax,ay,cell*0.34,0,7); ctx.fill();
+    ctx.strokeStyle=a.color; ctx.lineWidth=2; ctx.stroke();
+    text(a.mark,ax,ay,Math.max(11,cell*0.46),a.color,"center");
+  }
+  /* exit: always marked */
+  const ex=ox+(maze.exit%maze.w+0.5)*cell, ey=oy+(((maze.exit/maze.w)|0)+0.5)*cell;
+  const glow=ctx.createRadialGradient(ex,ey,2,ex,ey,cell*1.4);
+  glow.addColorStop(0,"rgba(255,107,107,0.95)"); glow.addColorStop(1,"rgba(255,107,107,0)");
+  ctx.fillStyle=glow; ctx.beginPath(); ctx.arc(ex,ey,cell*1.4,0,7); ctx.fill();
+  for(let i=0;i<2;i++){
+    const rr2=cell*(0.55+0.28*((phase*0.55+i*0.5)%1));
+    ctx.strokeStyle="rgba(255,107,107,"+(0.75-0.45*((phase*0.55+i*0.5)%1))+")";
+    ctx.lineWidth=2; ctx.beginPath(); ctx.arc(ex,ey,rr2,0,7); ctx.stroke();
+  }
+  text("EXIT",ex,ey,Math.max(10,cell*0.34),"#fff","center");
+  /* torch glow + player */
+  const plx=ox+(px+0.5)*cell, ply=oy+(py+0.5)*cell;
+  const tg=ctx.createRadialGradient(plx,ply,2,plx,ply,cell*(level().torch+1.2));
+  tg.addColorStop(0,"rgba(255,179,71,0.34)"); tg.addColorStop(1,"rgba(255,179,71,0)");
+  ctx.fillStyle=tg; ctx.beginPath(); ctx.arc(plx,ply,cell*(level().torch+1.2),0,7); ctx.fill();
+  if (state.pulseAnim){
+    const t=state.pulseAnim.t, r=cell*state.pulseAnim.radius*(0.25+0.75*t);
+    const shock=ctx.createRadialGradient(plx,ply,2,plx,ply,r);
+    shock.addColorStop(0,"rgba(234,246,255,0.42)"); shock.addColorStop(0.55,"rgba(77,208,225,0.20)");
+    shock.addColorStop(0.88,"rgba(77,208,225,0.34)"); shock.addColorStop(1,"rgba(77,208,225,0)");
+    ctx.fillStyle=shock; ctx.beginPath(); ctx.arc(plx,ply,r,0,7); ctx.fill();
+    ctx.strokeStyle="rgba(234,246,255,0.55)"; ctx.lineWidth=2;
+    for(let i=0;i<12;i++){const a=i*Math.PI/6+0.3;ctx.beginPath();
+      ctx.moveTo(plx+Math.cos(a)*r*0.72,ply+Math.sin(a)*r*0.72);
+      ctx.lineTo(plx+Math.cos(a)*r*1.04,ply+Math.sin(a)*r*1.04);ctx.stroke();}
+    ctx.shadowColor=COL.cyan; ctx.shadowBlur=18;
+    ctx.strokeStyle="rgba(160,240,255,"+(1-0.35*t)+")"; ctx.lineWidth=8;
+    ctx.beginPath(); ctx.arc(plx,ply,r,0,7); ctx.stroke();
+    ctx.strokeStyle="rgba(77,208,225,0.75)"; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.arc(plx,ply,r*0.68,0,7); ctx.stroke();
+    ctx.strokeStyle="rgba(234,246,255,0.9)"; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.arc(plx,ply,r*0.38,0,7); ctx.stroke(); ctx.shadowBlur=0;
+    rr(plx-62,ply-r-30,124,24,8,"rgba(6,18,28,0.92)","rgba(77,208,225,0.95)");
+    text("ECHO PULSE!",plx,ply-r-18,13,"#a0f0ff","center");
+    if(!shotMode){ state.pulseAnim.t+=0.022; if(state.pulseAnim.t>=1)state.pulseAnim=null; }
+  }
+  if (state.flareCell>=0 && state.screen==="play"){
+    const ang=Math.atan2(ey-ply,ex-plx);
+    const fx=plx+Math.cos(ang)*cell*1.9, fy=ply+Math.sin(ang)*cell*1.9;
+    ctx.strokeStyle=COL.gold; ctx.lineWidth=4; ctx.setLineDash([7,5]); ctx.beginPath();
+    ctx.moveTo(plx,ply); ctx.lineTo(fx,fy); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=COL.gold; ctx.beginPath(); ctx.moveTo(fx,fy);
+    ctx.lineTo(fx-Math.cos(ang-0.42)*cell*0.42,fy-Math.sin(ang-0.42)*cell*0.42);
+    ctx.lineTo(fx-Math.cos(ang+0.42)*cell*0.42,fy-Math.sin(ang+0.42)*cell*0.42);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle=COL.amber; ctx.beginPath(); ctx.arc(plx,ply,cell*0.30,0,7); ctx.fill();
+  ctx.fillStyle="#5a3200"; ctx.beginPath(); ctx.arc(plx,ply,cell*0.14,0,7); ctx.fill();
+  rr(plx-21,ply-cell*0.92,42,18,7,"rgba(6,18,28,0.88)","rgba(255,179,71,0.8)");
+  text("YOU",plx,ply-cell*0.92+9,10.5,COL.amber,"center");
+  rr(x+186,y+12,500,28,8,"rgba(6,18,28,0.82)","rgba(77,208,225,0.55)");
+  text("LIVING MAP  dark unknown → dim revealed → green explored · magenta dashed = believed route",x+198,y+26,12,COL.ink,"left","normal");
+  if(state.toolFx&&!shotMode){ state.toolFx.t+=0.016; if(state.toolFx.t>1.6)state.toolFx=null; }
+  ctx.restore();
+}
+function drawMinimap(x,y,w,h){
+  const maze=state.maze; if(!maze)return;
+  rr(x,y,w,h,12,COL.panel,"#2c5a78");
+  text("3 · PROVE — your living map, scored at EXIT",x+14,y+20,15,COL.gold,"left");
+  const cell=Math.min((w-20)/maze.w,(h-72)/maze.h);
+  const ox=x+(w-cell*maze.w)/2, oy=y+36+(h-72-cell*maze.h)/2;
+  state._mapGeom={ox,oy,cell};
+  for(let cy=0;cy<maze.h;cy++)for(let cx=0;cx<maze.w;cx++){
+    const c=C.idx(maze.w,cx,cy);
+    ctx.fillStyle=state.visited.has(c)?"#2a7a5c":(state.knownDim.has(c)?"#1d4258":"#0a1c2a");
+    ctx.fillRect(ox+cx*cell+0.5,oy+cy*cell+0.5,cell-1,cell-1);
+  }
+  if(state.route.length){
+    ctx.strokeStyle=COL.route;ctx.lineWidth=2.6;ctx.setLineDash([5,4]);ctx.beginPath();
+    state.route.forEach((c,i)=>{
+      const cx=ox+(c%maze.w+0.5)*cell,cy=oy+(((c/maze.w)|0)+0.5)*cell;
+      if(i===0)ctx.moveTo(cx,cy);else ctx.lineTo(cx,cy);
+    });ctx.stroke();ctx.setLineDash([]);
+  }
+  for(const [cs,type] of Object.entries(state.annotations)){
+    const c=Number(cs),a=CFG.annotations.find(v=>v.id===type);
+    const ax=ox+(c%maze.w+0.5)*cell, ay=oy+(((c/maze.w)|0)+0.5)*cell;
+    ctx.fillStyle="rgba(6,18,28,0.9)";ctx.beginPath();ctx.arc(ax,ay,Math.max(6,cell*0.42),0,7);ctx.fill();
+    ctx.strokeStyle=a.color;ctx.lineWidth=1.4;ctx.stroke();
+    text(a.mark,ax,ay,Math.max(8,cell*0.55),a.color,"center");
+  }
+  const ex=ox+(maze.exit%maze.w+0.5)*cell,ey=oy+(((maze.exit/maze.w)|0)+0.5)*cell;
+  text("★",ex,ey,Math.max(13,cell*0.9),COL.coral,"center");
+  const px=ox+(state.player%maze.w+0.5)*cell,py=oy+(((state.player/maze.w)|0)+0.5)*cell;
+  ctx.fillStyle=COL.amber;ctx.beginPath();ctx.arc(px,py,Math.max(3,cell*0.3),0,7);ctx.fill();
+  text("★ EXIT · magenta believed route "+state.route.length+" cells · notes "+Object.keys(state.annotations).length+" · dark = not yet revealed",
+    x+w/2,y+h-13,12,COL.muted,"center","normal");
+}
+function hudRow(y){
+  const t=fmtTime(elapsedNow());
+  text("GOAL: EXIT  ·  "+t+"  ·  "+state.steps+" steps  ·  "+level().name+" · "+gen().name+"  ·  seed "+state.seed,
+    14,y,13.5,"#c7dcea","left","normal");
+  text("target "+fmtTime(level().parTime)+" · shortest "+(state.maze?state.maze.metrics.solutionLength:"–"),
+    792,y,12.5,COL.muted,"right","normal");
+}
+function toolPanel(x,y,w){
+  text("1 · EXPLORE — reveal the dark, price shown first",x,y+12,15,COL.gold,"left");
+  const defs=[["pulse","Echo Pulse","SPACE",usePulse],["hint","Route Hint","H",useHint],["flare","Exit Flare","F",useFlare]];
+  defs.forEach((d,i)=>{
+    const t=level().tools[d[0]], bx=x+i*((w-16)/3+8), bw=(w-16)/3;
+    const active=state.toolFx&&state.toolFx.kind===d[0];
+    button(bx,y+26,bw,72,"",d[3],{disabled:state.charges[d[0]]<=0,onDisabled:d[3],active});
+    text(d[1],bx+bw/2,y+41,15,active?COL.mint:COL.ink,"center");
+    text(CFG.tools[i].benefit,bx+bw/2,y+59,12,COL.cyan,"center","normal");
+    text(state.charges[d[0]]+" left · −"+t.cost+" pts · ["+d[2]+"]",bx+bw/2,y+79,12,COL.amber,"center");
+  });
+  text("tool points spent: −"+state.penalty+" pts",x,y+110,13,COL.coral,"left");
+}
+function modePanel(x,y,w){
+  text("2 · MARK — note what you learn, draw your route",x,y+12,15,COL.gold,"left");
+  const modes=[["move","Move",""],["safe","S","safe route"],["dead","X","dead end"],["junction","J","crossroads"],["route","Draw","your route"]];
+  modes.forEach((m,i)=>{
+    const bw=(w-32)/5, bx=x+i*(bw+8);
+    button(bx,y+26,bw,42,"",()=>setMode(m[0]),{active:state.mode===m[0],size:13});
+    const a=CFG.annotations.find(v=>v.id===m[0]);
+    text(m[1],bx+bw/2,y+40,15,a?a.color:COL.ink,"center");
+    if(m[2])text(m[2],bx+bw/2,y+57,12,COL.muted,"center","normal");
+  });
+  button(x,y+76,132,34,"Clear route",()=>{state.route=[];state.routeSet=new Set();state.message="Believed route cleared.";},{size:13});
+  button(x+140,y+76,132,34,"Clear notes",()=>{state.annotations={};state.message="Map notes cleared.";},{size:13});
+  text("Your map is scored at EXIT.",x+284,y+93,12.5,COL.cyan,"left","normal");
+}
+function whatToDoNow(){
+  if (state.steps===0) return "NOW: Move to reveal the labyrinth.";
+  if (!state.used.pulse) return "NOW: Press SPACE — Echo Pulse reveals nearby corridors.";
+  if (!state.route.length) return "NOW: Mark S / X / J, then draw your believed route (mode 5).";
+  return "NOW: Reach EXIT — your map will be scored.";
+}
+function renderPlay(){
+  header(exploredPct().toFixed(1)+"%","EXPLORED · UNIQUE CELLS",true);
+  hudRow(62);
+  drawMazePanel(8,76,792,592);
+  toolPanel(812,76,460);
+  modePanel(812,196,460);
+  drawMinimap(812,314,460,354);
+  rr(8,676,792,52,10,COL.panel,"#2c5a78");
+  text(whatToDoNow(),22,692,15.5,COL.mint,"left");
+  text(state.message,22,714,13,COL.muted,"left","normal");
+  button(812,692,140,44,"Restart [R]",()=>newRun(state.seed));
+  button(962,692,140,44,"New seed [N]",()=>newRun(state.seed+1));
+  button(1112,692,160,44,"Menu [Esc]",()=>{state.screen="menu";});
+  text("Move arrows/WASD/tap · Echo SPACE · Route Hint H · Exit Flare F · modes 1 Move 2 S 3 X 4 J 5 Draw",
+    14,750,14,"#a9c9de","left","normal");
+  text("Score: speed 35 · efficient steps 25 · exploration 20 · your map 20 — tool prices shown before spending",
+    14,775,14,"#a9c9de","left","normal");
+}
+function renderMenu(){
+  header("ECHO + MAP","REVEAL · MARK · PROVE");
+  text("Explore the dark. Your map becomes the game.",14,150,26,COL.ink,"left");
+  text("Echo Pulse opens the dark. Cartographer notes and your drawn route prove how well you understood it.",
+    14,182,16,COL.muted,"left","normal");
+  text("LEVEL — each changes the decision, not just the size",14,224,16,COL.gold,"left");
+  CFG.levels.forEach((lv,i)=>{
+    const x=14+i*300;
+    button(x,240,284,118,"",()=>{state.levelIdx=i;},{active:state.levelIdx===i});
+    text(lv.name,x+142,268,22,COL.ink,"center");
+    text(lv.w+"×"+lv.h+" · light radius "+lv.torch+" · target "+fmtTime(lv.parTime),x+142,296,14,COL.cyan,"center","normal");
+    text(lv.decision,x+142,322,12.5,COL.muted,"center","normal");
+    text("Echo "+lv.tools.pulse.charges+" · Route Hint "+lv.tools.hint.charges+" · Exit Flare "+lv.tools.flare.charges,
+      x+142,342,12.5,COL.amber,"center","normal");
+  });
+  text("MAZE STYLE — same seed, different corridor character",14,392,16,COL.gold,"left");
+  CFG.generators.forEach((g,i)=>{
+    const x=14+i*450;
+    button(x,408,434,92,"",()=>{state.genIdx=i;},{active:state.genIdx===i});
+    text(g.name,x+217,434,20,COL.ink,"center");
+    text(g.character,x+217,462,14,COL.muted,"center","normal");
+  });
+  text("SEED "+state.seed,14,540,20,COL.ink,"left");
+  button(220,518,52,44,"−",()=>{state.seed=normalizeSeed(state.seed-1);});
+  button(280,518,52,44,"+",()=>{state.seed=normalizeSeed(state.seed+1);});
+  text("same seed + same choices = same maze, every time",350,540,14,COL.muted,"left","normal");
+  button(14,584,420,72,"▶  START MAPPING  [Enter]",()=>newRun(state.seed),{size:22});
+  rr(470,584,796,150,12,COL.panel,"#2c5a78");
+  text("HOW TO PLAY — goal, tools, proof",492,608,16,COL.gold,"left");
+  const lines=[
+    "• Goal: reach EXIT. Move with arrows/WASD or tap a neighbouring corridor.",
+    "• Echo Pulse reveals corridors. Route Hint lights true steps. Exit Flare points to EXIT.",
+    "• Mark S safe route, X dead end, J crossroads; draw the route you believe.",
+    "• Your score rewards speed, efficient steps, exploration and map quality; tools cost points.",
+    "• Depth behind the run: "+CFG.feats.length+" feats, "+(CFG.levels.length*CFG.generators.length)+" boards, "+C.countedSystems().total+" counted systems."];
+  lines.forEach((l,i)=>text(l,492,636+i*20,14.5,COL.ink,"left","normal"));
+  const key=level().id+"|"+gen().id, best=state.best[key];
+  text(best?("Best on "+level().name+" · "+gen().name+": "+best.total+" pts ("+best.grade+") in "+fmtTime(best.timeSec))
+           :("No proven run yet on "+level().name+" · "+gen().name+" — be the first."),
+    14,692,15,COL.amber,"left","normal");
+  text(state.message,14,724,15,COL.muted,"left","normal");
+  text("Offline single file · keyboard + mouse · no network",14,756,14.5,"#a9c9de","left","normal");
+}
+function renderWin(){
+  const s=state.summary;
+  header(s.total+" / 1000","SCORE · GRADE "+s.grade);
+  text("EXIT REACHED — YOUR MAP SURVIVED",14,150,28,COL.mint,"left");
+  text(level().name+" · "+gen().name+" · seed "+state.seed+" · maze quality "+s.quality+"/100",
+    14,180,15,COL.muted,"left","normal");
+  /* scorecard */
+  rr(8,200,640,330,12,COL.panel,"#2c5a78");
+  CFG.scoring.forEach((sc,i)=>{
+    const y=238+i*66, v=s.parts[sc.id];
+    text(sc.name+" ("+sc.weight+")",28,y,17,COL.ink,"left");
+    text(sc.note,28,y+22,12,COL.muted,"left","normal");
+    rr(300,y-13,240,26,6,"#0a1c2a");
+    rr(300,y-13,240*Math.max(0,Math.min(100,v))/100,26,6,i===3?COL.mint:COL.cyan);
+    text(Math.round(v)+"",612,y,22,COL.gold,"right");
+  });
+  text("tool penalty −"+s.toolPenalty+" pts  ·  grade "+s.grade+"  ·  feats "+s.featsUnlocked+"/"+CFG.feats.length,
+    28,502,16,COL.amber,"left");
+  /* run receipt */
+  rr(664,200,608,330,12,COL.panel,"#2c5a78");
+  text("RUN RECEIPT — every number from this run",686,226,16,COL.gold,"left");
+  const rows=[
+    ["Time",fmtTime(s.timeSec)+"  (target "+fmtTime(level().parTime)+")"],
+    ["Steps",s.steps+"  (shortest "+s.optimalSteps+")"],
+    ["Explored unique",s.exploredPct+"%"],
+    ["Map accuracy",s.accuracy+"%"],
+    ["Your believed route",s.routeCells+" cells · real corridors "+Math.round(s.carto.precision*100)+"% · progress "+Math.round(s.carto.coverage*100)+"%"],
+    ["Map notes",s.annotations+" placed · "+s.correctDead+" dead ends · "+s.correctJunction+" crossroads · "+s.correctSafe+" safe routes proven"],
+    ["Tools spent","Echo "+s.pulsesUsed+" · Route Hint "+s.hintsUsed+" · Exit Flare "+s.flaresUsed],
+    ["Best "+level().name+"·"+gen().name, state.best[level().id+"|"+gen().id]
+      ? state.best[level().id+"|"+gen().id].total+" pts ("+state.best[level().id+"|"+gen().id].grade+")" : s.total+" pts ("+s.grade+")"]];
+  rows.forEach((r,i)=>{
+    text(r[0],686,258+i*32,15,COL.muted,"left","normal");
+    text(String(r[1]),1252,258+i*32,15,COL.ink,"right");
+  });
+  text("Map accuracy = 75% route (real · progress · linked) + 25% correct notes",686,508,12.5,COL.cyan,"left","normal");
+  /* feats */
+  text("FEATS "+s.featsUnlocked+"/"+CFG.feats.length+" proven this run",14,556,16,COL.gold,"left");
+  s.feats.forEach((f,i)=>{
+    const x=14+(i%6)*210, y=576+Math.floor(i/6)*34;
+    rr(x,y,198,28,7,f.unlocked?"#0e5a44":"#10293d",f.unlocked?COL.mint:"#2c5a78");
+    text((f.unlocked?"✓ ":"· ")+f.name,x+10,y+14,12.5,f.unlocked?COL.ink:"#7d9db3","left","normal");
+  });
+  /* history */
+  const hist=state.history.length?state.history:[{seed:state.seed,level:level().name,gen:gen().name,timeSec:s.timeSec,steps:s.steps,total:s.total,grade:s.grade}];
+  text("ATTEMPTS: "+hist.slice(0,4).map(h=>"#"+h.seed+" "+h.total+"pts "+h.grade+" "+fmtTime(h.timeSec)).join("   ·   "),
+    14,726,14,COL.muted,"left","normal");
+  button(14,742,300,48,"▶ Play again [Enter]",()=>newRun(state.seed+1),{size:18});
+  button(328,742,260,48,"Same seed [R]",()=>newRun(state.seed));
+  button(602,742,200,48,"Menu [Esc]",()=>{state.screen="menu";});
+  text("Draw a bolder route next run — your map is 20 of your 100.",830,766,14,COL.cyan,"left","normal");
+}
+function renderAblation(){
+  const a=state.ablation;
+  header("+"+a.deltaSteps,"STEPS SAVED BY ECHO + MAP");
+  text("PROOF — same maze, with and without Echo + map",14,150,27,COL.ink,"left");
+  text("Seed "+state.seed+" · "+level().name+" · "+gen().name+" · one bot pulses and draws its route; the other searches from memory only.",
+    14,182,15,COL.muted,"left","normal");
+  const panels=[[8,"WITH ECHO PULSE + CARTOGRAPHER",a.withRun,COL.mint],
+                [648,"WITHOUT — BLIND SEARCH",a.withoutRun,COL.coral]];
+  for(const [x,label,run,color] of panels){
+    rr(x,206,624,420,12,COL.panel,"#2c5a78");
+    text(label,x+20,234,19,color,"left");
+    const maze=run.maze, cell=Math.min(560/maze.w,270/maze.h);
+    const ox=x+(624-cell*maze.w)/2, oy=252;
+    for(let cy=0;cy<maze.h;cy++)for(let cx=0;cx<maze.w;cx++){
+      const c=C.idx(maze.w,cx,cy);
+      ctx.fillStyle=run.visited.has(c)?"#2a7a5c":(run.known.has(c)?"#1d4258":"#0a1c2a");
+      ctx.fillRect(ox+cx*cell+0.5,oy+cy*cell+0.5,cell-1,cell-1);
+    }
+    if(run.route.length){
+      ctx.strokeStyle=COL.route;ctx.lineWidth=2.6;ctx.setLineDash([6,5]);ctx.beginPath();
+      run.route.forEach((c,i)=>{
+        const cx=ox+(c%maze.w+0.5)*cell,cy=oy+(((c/maze.w)|0)+0.5)*cell;
+        if(i===0)ctx.moveTo(cx,cy);else ctx.lineTo(cx,cy);
+      });ctx.stroke();ctx.setLineDash([]);
+    }
+    text("★",ox+(maze.exit%maze.w+0.5)*cell,oy+(((maze.exit/maze.w)|0)+0.5)*cell,18,COL.coral,"center");
+    const s=run.summary;
+    text(s.steps+" steps",x+20,556,30,COL.gold,"left");
+    text(fmtTime(s.timeSec)+" · explored "+s.exploredPct+"% · map accuracy "+s.accuracy+"% · score "+s.total+" ("+s.grade+")",
+      x+20,592,16,COL.ink,"left","normal");
+  }
+  rr(8,642,1264,86,12,"#0e2c42","#2c5a78");
+  text("Proven difference: "+a.deltaSteps+" fewer steps, "+a.deltaTime+"s faster, map accuracy "+a.withRun.summary.accuracy+
+    "% vs "+a.withoutRun.summary.accuracy+"% — the pulse and the map change decisions, not decoration.",
+    28,678,18,COL.ink,"left","normal");
+  text("Same maze, score and map rules as a human run. Full seed sweep in the dossier.",
+    28,706,14,COL.muted,"left","normal");
+  button(14,740,320,48,"▶ Play it yourself [Enter]",()=>newRun(state.seed),{size:17});
+}
+function render(){
+  buttons=[];
+  ctx.fillStyle=COL.bg; ctx.fillRect(0,0,W,H);
+  if(state.screen==="menu")renderMenu();
+  else if(state.screen==="win")renderWin();
+  else if(state.screen==="ablation")renderAblation();
+  else renderPlay();
+}
+/* ---------- input ---------- */
+function canvasPos(e){
+  const r=canvas.getBoundingClientRect();
+  return { x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height };
+}
+function cellAt(geom,pos){
+  if(!geom||!state.maze)return -1;
+  const cx=Math.floor((pos.x-geom.ox)/geom.cell), cy=Math.floor((pos.y-geom.oy)/geom.cell);
+  if(cx<0||cy<0||cx>=state.maze.w||cy>=state.maze.h)return -1;
+  return C.idx(state.maze.w,cx,cy);
+}
+function setMode(mode){
+  state.mode=mode;
+  state.message=mode==="move"?"Move mode: arrows / WASD / tap a neighbouring corridor.":
+    mode==="route"?"Draw your believed route: click, tap or drag map cells toward EXIT.":
+    "Mark "+({safe:"safe routes",dead:"dead ends",junction:"crossroads"}[mode]||mode)+" your map has revealed. Click again to erase.";
+}
+function mapAction(cell,erase,fromDrag){
+  if(cell<0||state.screen!=="play")return;
+  if(erase){
+    delete state.annotations[cell];
+    state.route=state.route.filter(c=>c!==cell); state.routeSet=new Set(state.route);
+    state.message="Erased map mark."; return;
+  }
+  if(state.mode==="route"){
+    if(!state.routeSet.has(cell)){state.route.push(cell);state.routeSet.add(cell);}
+    state.message="Your believed route: "+state.route.length+" cells. Connect start to EXIT.";
+  }else if(["safe","dead","junction"].includes(state.mode)){
+    if(!state.knownDim.has(cell)){
+      state.message="That cell is still dark — reveal it before annotating."; return;
+    }
+    if(state.annotations[cell]===state.mode && !fromDrag)delete state.annotations[cell];
+    else state.annotations[cell]=state.mode;
+    state.message="Map note placed: "+({safe:"safe route",dead:"dead end",junction:"crossroads"}[state.mode]||state.mode)+". It is judged at EXIT.";
+  }
+}
+let dragging=false, lastDragCell=-1;
+function dragLineTo(cell){
+  if(cell<0||cell===lastDragCell)return;
+  /* First cell of a press is a click (fromDrag=false) so clicking the same
+     annotation again erases it, as the mode message promises; cells added
+     while dragging paint without toggling. */
+  if(lastDragCell<0){ mapAction(cell,false,false); lastDragCell=cell; return; }
+  /* Interpolate so a fast drag cannot skip cells and break the route.
+     Skip the first interpolated cell: it was already applied on press,
+     and re-applying it would undo a click-erase. */
+  const w=state.maze.w;
+  let x0=lastDragCell%w, y0=(lastDragCell/w)|0;
+  const x1=cell%w, y1=(cell/w)|0;
+  const dx=Math.abs(x1-x0), dy=-Math.abs(y1-y0), sx=x0<x1?1:-1, sy=y0<y1?1:-1;
+  let err=dx+dy, first=true;
+  while(true){
+    if(!first)mapAction(C.idx(w,x0,y0),false,true);
+    first=false;
+    if(x0===x1&&y0===y1)break;
+    const e2=2*err;
+    if(e2>=dy){err+=dy;x0+=sx;}
+    if(e2<=dx){err+=dx;y0+=sy;}
+  }
+  lastDragCell=cell;
+}
+canvas.addEventListener("pointerdown",e=>{
+  canvas.focus();
+  const pos=canvasPos(e);
+  for(const b of buttons){
+    if(pos.x>=b.x&&pos.x<=b.x+b.w&&pos.y>=b.y&&pos.y<=b.y+b.h){
+      if(!b.disabled)b.action(); else if(b.onDisabled)b.onDisabled();
+      return;
+    }
+  }
+  if(state.screen!=="play")return;
+  const mapCell=cellAt(state._mapGeom,pos), mazeCell=cellAt(state._mazeGeom,pos);
+  if(e.button===2){ mapAction(mapCell>=0?mapCell:mazeCell,true); return; }
+  if(state.mode==="move"){
+    if(mazeCell>=0 && !movePlayerTo(mazeCell))
+      state.message="Wall or too far. Tap a neighbouring corridor.";
+  }else{
+    dragging=true; lastDragCell=-1;
+    dragLineTo(mapCell>=0?mapCell:mazeCell);
+  }
+});
+canvas.addEventListener("pointermove",e=>{
+  if(!dragging||state.mode==="move")return;
+  const pos=canvasPos(e);
+  const c=cellAt(state._mapGeom,pos);
+  dragLineTo(c>=0?c:cellAt(state._mazeGeom,pos));
+});
+window.addEventListener("pointerup",()=>{dragging=false;lastDragCell=-1;});
+window.addEventListener("pointercancel",()=>{dragging=false;lastDragCell=-1;});
+canvas.addEventListener("contextmenu",e=>e.preventDefault());
+window.addEventListener("keydown",e=>{
+  const k=e.key.toLowerCase();
+  if(["arrowup","arrowdown","arrowleft","arrowright"," "].includes(k))e.preventDefault();
+  /* Holding a tool/restart key must not drain charges or restart-loop;
+     movement keys may repeat. */
+  if(e.repeat && !["arrowup","arrowdown","arrowleft","arrowright","w","a","s","d"].includes(k))return;
+  if(state.screen==="menu"){
+    if(k==="enter")newRun(state.seed);
+    if(k==="arrowleft")state.genIdx=(state.genIdx+CFG.generators.length-1)%CFG.generators.length;
+    if(k==="arrowright")state.genIdx=(state.genIdx+1)%CFG.generators.length;
+    if(k==="arrowup")state.levelIdx=(state.levelIdx+CFG.levels.length-1)%CFG.levels.length;
+    if(k==="arrowdown")state.levelIdx=(state.levelIdx+1)%CFG.levels.length;
+    return;
+  }
+  if(state.screen==="win"||state.screen==="ablation"){
+    /* Enter mirrors each screen's primary button: win = Play again
+       (seed+1), ablation = Play it yourself (same seed). */
+    if(k==="enter")newRun(state.screen==="win"?state.seed+1:state.seed);
+    if(k==="r")newRun(state.seed);
+    if(k==="escape")state.screen="menu";
+    return;
+  }
+  if(k==="arrowup"||k==="w")tryMove(0,-1);
+  else if(k==="arrowdown"||k==="s")tryMove(0,1);
+  else if(k==="arrowleft"||k==="a")tryMove(-1,0);
+  else if(k==="arrowright"||k==="d")tryMove(1,0);
+  else if(k===" ")usePulse();
+  else if(k==="h")useHint();
+  else if(k==="f")useFlare();
+  else if(k==="r")newRun(state.seed);
+  else if(k==="n")newRun(state.seed+1);
+  else if(k==="escape")state.screen="menu";
+  else if(["1","2","3","4","5"].includes(k))
+    setMode(["move","safe","dead","junction","route"][Number(k)-1]);
+});
+/* ---------- deterministic shot states: real runs through the same
+   move/tool/cartography functions, fixed seed, simulated clock ---------- */
+function applyBotPath(run,fraction){
+  const n=Math.floor(run.path.length*fraction);
+  for(let i=0;i<n;i++){
+    const cell=run.path[i];
+    if(state.screen!=="play")break;
+    if(!movePlayerTo(cell))break;
+  }
+  return n;
+}
+function setupShot(kind){
+  /* Three labeled seed/level combinations across the shot set, so level and
+     style variety is visual proof, not just text: cover+scorecard share the
+     reference run (Uncertainty/Winding, shotSeed); cartographer proves
+     Orientation/Branching; ablation proves Pressure/Winding. Each shot's
+     HUD/receipt/header prints its level, style and seed. */
+  if(kind==="cartographer"){ state.levelIdx=0; state.genIdx=1; state.seed=CFG.shotSeed+1; }
+  else if(kind==="ablation"){ state.levelIdx=2; state.genIdx=0;
+    /* median-delta seed from a 40-seed Pressure/Winding scan
+       (delta 280 steps), representative, not the maximum */
+    state.seed=20261235; }
+  else { state.levelIdx=1; state.genIdx=0; state.seed=CFG.shotSeed; }
+  if(kind==="ablation"){
+    const withRun=C.botRun(gen().id,state.levelIdx,state.seed,"informed");
+    const withoutRun=C.botRun(gen().id,state.levelIdx,state.seed,"blind");
+    state.maze=withRun.maze;
+    state.ablation={withRun,withoutRun,
+      deltaSteps:withoutRun.summary.steps-withRun.summary.steps,
+      deltaTime:Math.round((withoutRun.summary.timeSec-withRun.summary.timeSec)*10)/10};
+    state.screen="ablation";
+    return;
+  }
+  newRun(state.seed);
+  if(kind==="cover"||kind==="cartographer"){
+    const bot=C.botRun(gen().id,state.levelIdx,state.seed,"explorer");
+    applyBotPath(bot,kind==="cover"?0.45:0.55);
+    /* annotate a readable subset of what the run truly encountered */
+    const encountered=[...state.visited].filter(c=>{
+      const deg=C.neighbors(state.maze,c).length;
+      return (deg===1&&c!==state.maze.start&&c!==state.maze.exit)||deg>=3;
+    });
+    const stride=Math.max(1,Math.floor(encountered.length/12));
+    encountered.filter((c,i)=>i%stride===0).slice(0,12).forEach(c=>{
+      state.annotations[c]=C.neighbors(state.maze,c).length===1?"dead":"junction";
+    });
+    /* hypothesis: one believed chain, start -> here -> exit, in order */
+    const back=C.pathTo(C.bfs(state.maze,state.maze.start),state.maze.start,state.player);
+    const ahead=C.pathTo(C.bfs(state.maze,state.player),state.player,state.maze.exit);
+    const believed=[...back,...ahead.slice(1)];
+    state.route=believed; state.routeSet=new Set(believed);
+    const safeSpots=believed.filter(c=>state.visited.has(c)&&c!==state.maze.start&&c!==state.maze.exit&&c!==state.player&&!state.annotations[c]);
+    [0.22,0.52,0.82].forEach(f=>{
+      const c=safeSpots[Math.floor(safeSpots.length*f)];
+      if(c!==undefined)state.annotations[c]="safe";
+    });
+    for(const c of Object.keys(state.annotations)){
+      if(Object.keys(state.annotations).length<=12)break;
+      if(state.annotations[c]==="junction")delete state.annotations[c];
+    }
+    usePulse();
+    state.simTime=Math.round(state.steps*0.5*10)/10;
+    state.mode=kind==="cartographer"?"route":"move";
+    state.message=kind==="cartographer"
+      ?"Cartographer at work: S/X/J notes placed, believed route drawn, Echo Pulse ring revealing corridors."
+       :"The labyrinth is opening: Echo ring revealed corridors; magenta dashes are your believed route to EXIT.";
+    state.screen="play";
+  }else if(kind==="scorecard"){
+    const strat=C.botRun(gen().id,state.levelIdx,state.seed,"strategist");
+    state.route=strat.route; state.routeSet=new Set(strat.route);
+    state.annotations={...strat.annotations};
+    /* spend the same tools the bot spent, at the same points on the path,
+       through the real tool functions (pulsing 3x at start would no-op) */
+    state.simTime=strat.summary.timeSec;
+    const pulseEvery=Math.max(8,Math.floor(strat.path.length/3));
+    strat.path.forEach((cell,i)=>{
+      if(state.screen!=="play")return;
+      movePlayerTo(cell);
+      if(i%pulseEvery===pulseEvery-1)usePulse();
+    });
+    state.elapsed=strat.summary.timeSec;
+    if(state.screen==="play")finishRun();
+    /* prior attempts: real bot runs on neighbouring seeds */
+    state.history=[state.seed-2,state.seed-1].map(sd=>{
+      const r=C.botRun(gen().id,state.levelIdx,sd,"strategist").summary;
+      return {seed:sd,level:level().name,gen:gen().name,timeSec:r.timeSec,steps:r.steps,total:r.total,grade:r.grade};
+    });
+    state.history.unshift({seed:state.seed,level:level().name,gen:gen().name,
+      timeSec:state.summary.timeSec,steps:state.summary.steps,total:state.summary.total,grade:state.summary.grade});
+  }
+}
+loadLocal();
+if(shotMode)setupShot(shotMode);
+window.__ECHO__={state,core:C,newRun,movePlayerTo,usePulse,useHint,useFlare,setMode,mapAction};
+function frame(){ render(); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

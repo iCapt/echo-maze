@@ -1,0 +1,6 @@
+[
+  { "name": "1-cover.png", "query": "?shot=cover" },
+  { "name": "2-cartographer.png", "query": "?shot=cartographer" },
+  { "name": "3-scorecard.png", "query": "?shot=scorecard" },
+  { "name": "4-ablation.png", "query": "?shot=ablation" }
+]
