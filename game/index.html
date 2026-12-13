@@ -24,8 +24,8 @@
    verify-counts script all read from this one object. */
 const CONFIG = {
   title: "ECHO MAZE",
-  headline: "A living labyrinth that reveals itself as you explore",
-  tagline: "Echo Pulse reveals. Cartographer proves.",
+  headline: "Pulse reveals the maze — and wakes the Warden",
+  tagline: "Pulse reveals. Warden hunts. Map proves.",
   defaultSeed: 20261212,
   shotSeed: 20261212,
   candidatesPerMaze: 16,
@@ -45,9 +45,9 @@ const CONFIG = {
       tools:{ pulse:{charges:3,radius:4,cost:40},  hint:{charges:1,cells:10,cost:120}, flare:{charges:2,radius:3,cost:60} } }
   ],
   tools: [
-    { id:"pulse", name:"Echo Pulse", key:"SPACE", benefit:"Reveal nearby corridors" },
-    { id:"hint",  name:"Route Hint", key:"H",    benefit:"Light the next true steps" },
-    { id:"flare", name:"Exit Flare", key:"F",  benefit:"Mark EXIT + show direction" }
+    { id:"pulse", name:"Echo Pulse", key:"SPACE", benefit:"Reveal corridors" },
+    { id:"hint",  name:"Route Hint", key:"H",    benefit:"True next steps" },
+    { id:"flare", name:"Exit Flare", key:"F",  benefit:"Mark EXIT" }
   ],
   annotations: [
     { id:"safe", name:"Safe route", mark:"S", color:"#39d98a" },
@@ -342,8 +342,11 @@ function scoreRun(input){
   /* input: levelIdx, timeSec, steps, exploredUnique, cells, optimalSteps,
      accuracy, toolPenalty (points on the 1000 scale), won */
   const level = CONFIG.levels[input.levelIdx];
-  const speedScore = clamp(150*level.parTime/(level.parTime+Math.max(1,input.timeSec)), 0, 100);
-  const efficiencyScore = clamp(100*input.optimalSteps/Math.max(1,input.steps), 0, 100);
+  /* No exit, no speed/efficiency credit: dying in 1 step must not farm
+     Swift/Efficient feats or a grade-S loss. Exploration + map still count. */
+  const lost = input.won === 0 || input.won === false;
+  const speedScore = lost ? 0 : clamp(150*level.parTime/(level.parTime+Math.max(1,input.timeSec)), 0, 100);
+  const efficiencyScore = lost ? 0 : clamp(100*input.optimalSteps/Math.max(1,input.steps), 0, 100);
   const exploredPct = clamp(100*Math.max(0,input.exploredUnique)/Math.max(1,input.cells), 0, 100);
   const explorationScore = clamp(100*(exploredPct/85), 0, 100);
   const cartographyScore = clamp(input.accuracy, 0, 100);
@@ -473,7 +476,7 @@ const params = new URLSearchParams(location.search);
 const shotMode = params.get("shot") || "";
 const COL = { bg:"#0a1e2e", panel:"#10293d", panel2:"#16334a", ink:"#eaf6ff", muted:"#9fc3d9",
   amber:"#ffb347", gold:"#ffd166", mint:"#39d98a", coral:"#ff6b6b", cyan:"#4dd0e1",
-  wall:"#7fd4ff", route:"#d96bb8", floor:"#1e6b4a", floorDim:"#14303f", dark:"#081826" };
+  wall:"#7fd4ff", route:"#ff7ac6", floor:"#17573f", floorDim:"#122f42", dark:"#081826" };
 let buttons = [];
 const state = {
   screen:"menu", levelIdx:1, genIdx:0, seed:CFG.defaultSeed,
@@ -481,6 +484,8 @@ const state = {
   mode:"move", annotations:{}, route:[], routeSet:new Set(),
   charges:{pulse:0,hint:0,flare:0}, used:{pulse:0,hint:0,flare:0}, penalty:0,
   hintPath:[], hintFrom:-1, flareCell:-1, pulseAnim:null, toolFx:null, message:"Choose a level and maze style, then start mapping.",
+  warden:-1, wardenTrail:[], hearts:3, catches:0, invuln:0, wardenTick:0, phase:0,
+  shards:new Set(), shardsGot:0, anim:null, flash:0, shotSetup:false,
   startedAt:0, elapsed:0, simTime:null, summary:null, history:[], best:{},
   ablation:null, shotLabel:""
 };
@@ -497,8 +502,16 @@ function loadLocal(){
     const history = JSON.parse(localStorage.getItem("echoMazeHistory")||"[]");
     const best = JSON.parse(localStorage.getItem("echoMazeBest")||"{}");
     state.history = Array.isArray(history)
-      ? history.filter(h=>h && Number.isFinite(h.seed) && Number.isFinite(h.total)).slice(0,CFG.historyRows) : [];
-    state.best = best && typeof best==="object" && !Array.isArray(best) ? best : {};
+      ? history.filter(h=>h && Number.isFinite(h.seed) && Number.isFinite(h.total)
+          && Number.isFinite(h.timeSec) && typeof h.grade==="string"
+          && typeof h.level==="string" && typeof h.gen==="string").slice(0,CFG.historyRows) : [];
+    /* Validate each best entry: a corrupt total ("x", undefined) would
+       render NaN and block every future best update forever. */
+    state.best = {};
+    if (best && typeof best==="object" && !Array.isArray(best))
+      for (const [k,v] of Object.entries(best))
+        if (v && Number.isFinite(v.total) && Number.isFinite(v.timeSec)
+            && typeof v.grade==="string" && Number.isFinite(v.seed)) state.best[k]=v;
   }catch(e){ state.history=[]; state.best={}; }
 }
 function normalizeSeed(seed){
@@ -511,6 +524,56 @@ function saveLocal(){
     localStorage.setItem("echoMazeHistory", JSON.stringify(state.history.slice(0,CFG.historyRows)));
     localStorage.setItem("echoMazeBest", JSON.stringify(state.best));
   }catch(e){}
+}
+function farthestCell(from){
+  const d=C.bfs(state.maze,from).dist; let best=state.maze.start,bd=-1;
+  for(let c=0;c<d.length;c++){ if(c!==state.maze.exit&&c!==from&&d[c]>bd){bd=d[c];best=c;} }
+  return best;
+}
+function phaseInfo(){
+  const names=["CALM","STIRRING","HUNTING","FRENZY"];
+  return { idx:state.phase, name:names[state.phase], every:[5,4,3,2][state.phase] };
+}
+function updatePhase(){
+  const pct=exploredPct(), t=elapsedNow(), par=level().parTime;
+  let ph=0;
+  if(pct>=30||state.used.pulse>=1||t>par*0.35)ph=1;
+  if(pct>=55||state.used.pulse>=2||t>par*0.65)ph=2;
+  if(pct>=78||t>par*0.95)ph=3;
+  if(ph>state.phase){ state.phase=ph;
+    if(!state.shotSetup)state.message="The labyrinth darkens — "+phaseInfo().name+". The Warden moves faster now."; }
+}
+function wardenDist(){
+  if(state.warden<0||!state.maze)return 99;
+  return C.bfs(state.maze,state.warden).dist[state.player];
+}
+function checkCatch(){
+  if(state.screen!=="play"||state.warden!==state.player||state.invuln>0)return false;
+  state.hearts--; state.catches++; state.flash=1;
+  if(state.hearts<=0){ finishRun(false); return true; }
+  state.message="THE WARDEN CAUGHT YOU! Heart lost ("+state.hearts+" left). It retreats into the dark — move!";
+  state.warden=farthestCell(state.player); state.wardenTrail=[]; state.invuln=14; state.wardenTick=0;
+  return true;
+}
+function moveWarden(reason){
+  if(state.screen!=="play"||state.warden<0||state.shotSetup)return;
+  const b=C.bfs(state.maze,state.warden);
+  const path=C.pathTo(b,state.warden,state.player);
+  if(path.length>1){ state.wardenTrail.push(state.warden);
+    state.wardenTrail=state.wardenTrail.slice(-5); state.warden=path[1]; }
+  if(!checkCatch()&&reason==="pulse")
+    state.message+="  The Warden heard that pulse.";
+}
+function placeShards(){
+  const d=C.bfs(state.maze,state.maze.start).dist;
+  const dead=[]; for(let c=0;c<state.maze.w*state.maze.h;c++)
+    if(C.neighbors(state.maze,c).length===1&&c!==state.maze.start&&c!==state.maze.exit)dead.push(c);
+  dead.sort((a,b)=>d[b]-d[a]);
+  const picked=[];
+  for(const c of dead){ if(picked.length>=3)break;
+    if(picked.every(q=>Math.abs(q%state.maze.w-c%state.maze.w)+Math.abs(((q/state.maze.w)|0)-((c/state.maze.w)|0))>=5))picked.push(c); }
+  for(const c of dead){ if(picked.length>=3)break; if(!picked.includes(c))picked.push(c); }
+  state.shards=new Set(picked);
 }
 function newRun(seed){
   state.seed = normalizeSeed(seed); seed = state.seed;
@@ -525,19 +588,32 @@ function newRun(seed){
   state.used = { pulse:0, hint:0, flare:0 }; state.penalty = 0;
   state.hintPath = []; state.hintFrom = -1; state.flareCell = -1; state.pulseAnim = null; state.toolFx = null;
   state.elapsed = 0; state.simTime = null; state.summary = null;
+  state.hearts=3; state.catches=0; state.invuln=0; state.wardenTick=0; state.phase=0;
+  state.shardsGot=0; state.anim=null; state.flash=0; state.wardenTrail=[];
+  placeShards(); state.warden=farthestCell(state.player);
   state.startedAt = performance.now();
   state.screen = "play";
-  state.message = "Goal: reach EXIT. Explore, mark what you learn, draw the route you believe.";
+  state.message = "Reach EXIT. Pulse reveals — but the Warden hears every pulse. Grab gold shards for +1 Pulse.";
 }
 function exploredPct(){ return state.maze ? 100*state.visited.size/state.maze.metrics.cells : 0; }
 function movePlayerTo(cell){
   if (state.screen!=="play" || !state.maze) return false;
   if (!C.neighbors(state.maze, state.player).includes(cell)) return false;
+  const from=state.player;
   state.player = cell; state.steps++;
+  state.anim={from,to:cell,t:state.shotSetup?1:0};
   state.visited.add(cell);
   C.revealAround(state.maze, cell, level().torch, state.knownDim);
   if (state.hintPath.length && state.hintPath[0]===cell) state.hintPath.shift();
-  if (cell === state.maze.exit) finishRun();
+  else if (state.hintPath.length){ state.hintPath=[]; state.hintFrom=-1; } /* deviated: stale trail cleared */
+  if (state.shards.has(cell)){ state.shards.delete(cell); state.shardsGot++;
+    state.charges.pulse++; state.message="Echo Shard claimed! +1 Echo Pulse ("+state.shardsGot+"/3 shards)."; }
+  if (cell === state.maze.exit){ finishRun(true); return true; }
+  if(state.invuln>0)state.invuln--;
+  if(checkCatch())return true;
+  updatePhase();
+  if(!state.shotSetup){ state.wardenTick++;
+    if(state.wardenTick>=phaseInfo().every){ state.wardenTick=0; moveWarden("step"); } }
   return true;
 }
 function tryMove(dx,dy){
@@ -559,13 +635,15 @@ function usePulse(){
   state.charges.pulse--; state.used.pulse++; state.penalty += t.cost;
   state.pulseAnim = { cell:state.player, radius:t.radius, t: shotMode?0.55:0 };
   state.toolFx = { kind:"pulse", cell:state.player, radius:t.radius, t:shotMode?0.55:0 };
-  state.message = "Echo Pulse revealed "+(state.knownDim.size-knownBefore)+" new corridors for "+t.cost+" pts — mark what changed.";
+  updatePhase();
+  state.message = "Echo Pulse revealed "+(state.knownDim.size-knownBefore)+" corridors (−"+t.cost+" pts).";
+  moveWarden("pulse");
 }
 function useHint(){
   if (state.screen!=="play") return;
   const t = level().tools.hint;
   if (state.charges.hint<=0){ state.message="No Route Hints left."; return; }
-  if (state.hintPath.length && state.hintFrom===state.player){
+  if (state.hintPath.length){
     state.message="Route Hint already lit from here — no charge spent."; return;
   }
   state.charges.hint--; state.used.hint++; state.penalty += t.cost;
@@ -580,28 +658,32 @@ function useFlare(){
   if (state.screen!=="play") return;
   const t = level().tools.flare;
   if (state.charges.flare<=0){ state.message="No Exit Flares left."; return; }
-  if (state.flareCell>=0){ state.message="Exit Flare already marks EXIT — no charge spent."; return; }
+  const knownBefore = state.knownDim.size;
+  C.revealAround(state.maze, state.maze.exit, t.radius+state.used.flare, state.knownDim);
+  if (state.flareCell>=0 && state.knownDim.size===knownBefore){
+    state.message="Exit Flare would reveal nothing new — no charge spent."; return; }
   state.charges.flare--; state.used.flare++; state.penalty += t.cost;
   state.flareCell = state.maze.exit;
-  C.revealAround(state.maze, state.maze.exit, t.radius, state.knownDim);
   state.toolFx = { kind:"flare", cell:state.maze.exit, t:shotMode?0.55:0 };
   state.message = "Exit Flare marked EXIT for "+t.cost+" pts — follow the gold direction beam.";
 }
-function finishRun(){
+function finishRun(won){
+  if(won===undefined)won=true;
   state.elapsed = elapsedNow();
   const carto = C.cartography(state.maze, state.route, state.annotations);
   const score = C.scoreRun({ levelIdx:state.levelIdx, timeSec:state.elapsed, steps:state.steps,
     exploredUnique:state.visited.size, cells:state.maze.metrics.cells,
     optimalSteps:state.maze.metrics.solutionLength, accuracy:carto.accuracy,
-    toolPenalty:state.penalty, won:true });
+    toolPenalty:state.penalty, won });
   const toolsUsed = state.used.pulse+state.used.hint+state.used.flare;
-  const summary = { won:1, levelIdx:state.levelIdx, genId:gen().id, seed:state.seed,
+  const summary = { won:won?1:0, hearts:state.hearts, catches:state.catches, shards:state.shardsGot, phase:phaseInfo().name, levelIdx:state.levelIdx, genId:gen().id, seed:state.seed,
     timeSec:Math.round(state.elapsed*10)/10, steps:state.steps,
     exploredPct:Math.round(score.exploredPct*10)/10, accuracy:carto.accuracy,
     routeCells:state.route.length, annotations:carto.annotations,
     correctDead:carto.correctDead, correctJunction:carto.correctJunction, correctSafe:carto.correctSafe,
     pulsesUsed:state.used.pulse, hintsUsed:state.used.hint, flaresUsed:state.used.flare,
-    toolsUsed, toolPenalty:state.penalty, noToolWon:toolsUsed===0?1:0, wonLevel:state.levelIdx,
+    toolsUsed, toolPenalty:state.penalty,
+    noToolWon:(won&&toolsUsed===0)?1:0, wonLevel:won?state.levelIdx:-1,
     speedScore:Math.round(score.speedScore), efficiencyScore:Math.round(score.efficiencyScore),
     total:score.total, grade:score.grade, parts:score.parts, carto,
     optimalSteps:state.maze.metrics.solutionLength, quality:state.maze.quality };
@@ -609,12 +691,12 @@ function finishRun(){
   summary.featsUnlocked = summary.feats.filter(f=>f.unlocked).length;
   state.summary = summary;
   state.screen = "win";
-  state.message = "Exit reached. Your map survived the labyrinth.";
+  state.message = won?"Exit reached. Your map survived the labyrinth.":"The Warden took the last heart. Your map remains.";
   if (!shotMode){
     const key = level().id+"|"+gen().id;
-    if (!state.best[key] || summary.total > state.best[key].total)
+    if (won && (!state.best[key] || summary.total > state.best[key].total))
       state.best[key] = { total:summary.total, timeSec:summary.timeSec, grade:summary.grade, seed:state.seed };
-    state.history.unshift({ seed:state.seed, level:level().name, gen:gen().name,
+    state.history.unshift({ seed:state.seed, level:level().name, gen:gen().name, won:won?1:0,
       timeSec:summary.timeSec, steps:summary.steps, total:summary.total, grade:summary.grade });
     state.history = state.history.slice(0, CFG.historyRows);
     saveLocal();
@@ -639,15 +721,15 @@ function button(x,y,w,h,label,action,opts){
 function heroCards(){
   const cards = [
     ["ECHO PULSE","Reveal the dark around you",COL.cyan],
+    ["THE WARDEN","Every pulse calls it closer","#ff5252"],
     ["CARTOGRAPHER","Mark notes · draw your believed route",COL.mint],
-    ["3 LEVELS","Orientation → Uncertainty → Pressure",COL.gold],
-    ["2 MAZE STYLES","Winding paths · Branching paths",COL.amber]];
+    ["3 LEVELS · 2 STYLES","Orientation → Pressure · Winding · Branching",COL.gold]];
   const cw=(W-16-3*8)/4;
   cards.forEach((c,i)=>{
     const x=8+i*(cw+8);
-    rr(x,8,cw,54,10,i<2?"#12384a":"#0e2c42",i<2?c[2]:"#2c5a78");
-    text(c[0],x+cw/2,27,i<2?21:15,i<2?c[2]:"#a8bfd0","center");
-    text(c[1],x+cw/2,49,i<2?12.5:11,i<2?COL.ink:"#7d9db3","center","normal");
+    rr(x,8,cw,54,10,"#12384a",c[2]);
+    text(c[0],x+cw/2,27,19,c[2],"center");
+    text(c[1],x+cw/2,49,12,COL.ink,"center","normal");
   });
 }
 function header(dominant, dominantLabel, compact){
@@ -655,7 +737,7 @@ function header(dominant, dominantLabel, compact){
     /* Gameplay header: one calm line. Hero cards live on menu/win/ablation;
        during play the maze is the dominant element. */
     text("ECHO MAZE",14,30,28,COL.ink,"left");
-    text("Reach EXIT  ·  Pulse reveals  ·  Map proves",238,30,17,COL.cyan,"left","normal");
+    text("Pulse reveals  ·  Warden hunts  ·  Map proves",238,30,18,COL.cyan,"left","normal");
     if (dominant!==undefined){
       text(dominant,W-14,24,22,"#c9a86a","right");
       text(dominantLabel,W-14,44,10.5,"#7d9db3","right","normal");
@@ -684,9 +766,9 @@ function drawMazePanel(x,y,w,h,opts){
   for(let cy=0;cy<maze.h;cy++)for(let cx=0;cx<maze.w;cx++){
     const c=C.idx(maze.w,cx,cy), known=state.knownDim.has(c), vis=state.visited.has(c);
     const d=Math.hypot(cx-px,cy-py), torch=d<=level().torch+0.01;
-    let fill=COL.dark;
-    if (known) fill=vis?COL.floor:COL.floorDim;
-    if (torch&&known) fill="#2a5a74";
+    let fill=(cx+cy)%2?"#071826":"#091e30";
+    if (known) fill=vis?((cx+cy)%2?"#1d6b4a":"#237a54"):COL.floorDim;
+    if (torch&&known) fill="#2f6d86";
     ctx.fillStyle=fill; ctx.fillRect(ox+cx*cell+0.5,oy+cy*cell+0.5,cell-1,cell-1);
     if (known){
       const breathe=0.05+0.045*Math.sin(phase*2.2+(cx+cy)*0.55);
@@ -694,7 +776,7 @@ function drawMazePanel(x,y,w,h,opts){
       ctx.fillRect(ox+cx*cell+1,oy+cy*cell+1,cell-2,cell-2);
     }
     if (known){
-      ctx.strokeStyle=torch?"#aee6ff":COL.wall; ctx.lineWidth=Math.max(1.4,cell*0.09);
+      ctx.strokeStyle=torch?"#c8f2ff":COL.wall; ctx.lineWidth=Math.max(2.2,cell*0.15); ctx.lineCap="round";
       ctx.beginPath();
       const X=ox+cx*cell,Y=oy+cy*cell,wall=maze.walls[c];
       if(wall&1){ctx.moveTo(X,Y);ctx.lineTo(X+cell,Y);}
@@ -709,8 +791,8 @@ function drawMazePanel(x,y,w,h,opts){
     const routePath=()=>{ctx.beginPath();state.route.forEach((c,i)=>{
       const cx=ox+(c%maze.w+0.5)*cell, cy=oy+(((c/maze.w)|0)+0.5)*cell;
       if(i===0)ctx.moveTo(cx,cy);else ctx.lineTo(cx,cy);});};
-    ctx.strokeStyle="rgba(20,0,24,0.72)"; ctx.lineWidth=Math.max(3.6,cell*0.25); ctx.setLineDash([]); routePath(); ctx.stroke();
-    ctx.strokeStyle=COL.route; ctx.lineWidth=Math.max(2,cell*0.145); ctx.setLineDash([7,5]);
+    ctx.strokeStyle="rgba(20,0,24,0.45)"; ctx.lineWidth=Math.max(2,cell*0.12); ctx.setLineDash([]); routePath(); ctx.stroke();
+    ctx.strokeStyle="rgba(255,110,180,0.62)"; ctx.lineWidth=Math.max(1.4,cell*0.075); ctx.setLineDash([6,6]);
     routePath(); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle="rgba(255,255,255,0.85)";
     for(let i=12;i<state.route.length;i+=18){
@@ -741,9 +823,55 @@ function drawMazePanel(x,y,w,h,opts){
   for(const [cs,type] of Object.entries(state.annotations)){
     const c=Number(cs), a=CFG.annotations.find(v=>v.id===type);
     const ax=ox+(c%maze.w+0.5)*cell, ay=oy+(((c/maze.w)|0)+0.5)*cell;
-    ctx.fillStyle="rgba(6,18,28,0.88)"; ctx.beginPath(); ctx.arc(ax,ay,cell*0.34,0,7); ctx.fill();
+    ctx.fillStyle="rgba(6,18,28,0.88)"; ctx.beginPath(); ctx.arc(ax,ay,cell*0.29,0,7); ctx.fill();
     ctx.strokeStyle=a.color; ctx.lineWidth=2; ctx.stroke();
     text(a.mark,ax,ay,Math.max(11,cell*0.46),a.color,"center");
+  }
+  /* echo shards: gold diamonds in dead ends, +1 Pulse */
+  for(const c of state.shards){ if(!state.knownDim.has(c))continue;
+    const sx=ox+(c%maze.w+0.5)*cell, sy=oy+(((c/maze.w)|0)+0.5)*cell, r=cell*0.34*(1+0.12*Math.sin(phase*4));
+    ctx.save(); ctx.shadowColor=COL.gold; ctx.shadowBlur=14; ctx.fillStyle=COL.gold;
+    ctx.beginPath(); ctx.moveTo(sx,sy-r); ctx.lineTo(sx+r*0.7,sy); ctx.lineTo(sx,sy+r); ctx.lineTo(sx-r*0.7,sy);
+    ctx.closePath(); ctx.fill(); ctx.restore();
+    ctx.fillStyle="#fff3c4"; ctx.beginPath(); ctx.arc(sx,sy,cell*0.09,0,7); ctx.fill();
+  }
+  /* THE WARDEN: visible when revealed; red eyes in the dark when close */
+  if(state.warden>=0){
+    const wx=ox+(state.warden%maze.w+0.5)*cell, wy=oy+(((state.warden/maze.w)|0)+0.5)*cell;
+    const wd=wardenDist(), seen=state.knownDim.has(state.warden)||wd<=6;
+    if(seen){
+      for(let i=0;i<state.wardenTrail.length;i++){ const tc=state.wardenTrail[i];
+        ctx.fillStyle="rgba(255,60,60,"+(0.05+0.05*i)+")";
+        ctx.beginPath(); ctx.arc(ox+(tc%maze.w+0.5)*cell,oy+(((tc/maze.w)|0)+0.5)*cell,cell*0.30,0,7); ctx.fill(); }
+      const bob=Math.sin(phase*3.2)*cell*0.05;
+      const aura=ctx.createRadialGradient(wx,wy+bob,2,wx,wy+bob,cell*1.25);
+      aura.addColorStop(0,"rgba(30,0,14,0.96)"); aura.addColorStop(0.55,"rgba(150,10,45,0.62)");
+      aura.addColorStop(1,"rgba(255,40,70,0)");
+      ctx.fillStyle=aura; ctx.beginPath(); ctx.arc(wx,wy+bob,cell*1.7,0,7); ctx.fill();
+      ctx.save(); ctx.shadowColor="#ff2244"; ctx.shadowBlur=22;
+      ctx.fillStyle="#12030c"; ctx.beginPath();
+      ctx.moveTo(wx-cell*0.55,wy-cell*0.95+bob); ctx.lineTo(wx-cell*0.28,wy-cell*0.55+bob);
+      ctx.lineTo(wx,wy-cell*0.82+bob); ctx.lineTo(wx+cell*0.28,wy-cell*0.55+bob);
+      ctx.lineTo(wx+cell*0.55,wy-cell*0.95+bob);
+      ctx.quadraticCurveTo(wx+cell*0.72,wy-cell*0.20+bob,wx+cell*0.58,wy+cell*0.62+bob);
+      ctx.lineTo(wx+cell*0.30,wy+cell*0.38+bob); ctx.lineTo(wx,wy+cell*0.68+bob);
+      ctx.lineTo(wx-cell*0.30,wy+cell*0.38+bob); ctx.lineTo(wx-cell*0.58,wy+cell*0.62+bob);
+      ctx.quadraticCurveTo(wx-cell*0.72,wy-cell*0.20+bob,wx-cell*0.55,wy-cell*0.95+bob);
+      ctx.fill(); ctx.strokeStyle="#ff5252"; ctx.lineWidth=3; ctx.stroke(); ctx.restore();
+      ctx.strokeStyle="rgba(255,120,120,0.9)"; ctx.lineWidth=2.4; ctx.beginPath();
+      for(let ti=-2;ti<=2;ti++){ctx.moveTo(wx+ti*cell*0.16,wy+cell*0.18+bob);
+        ctx.lineTo(wx+ti*cell*0.16+cell*0.07,wy+cell*0.34+bob);} ctx.stroke();
+      ctx.save(); ctx.shadowColor="#ff2222"; ctx.shadowBlur=12; ctx.fillStyle="#ff3838";
+      ctx.beginPath(); ctx.arc(wx-cell*0.24,wy-cell*0.22+bob,cell*0.13,0,7); ctx.fill();
+      ctx.beginPath(); ctx.arc(wx+cell*0.24,wy-cell*0.22+bob,cell*0.13,0,7); ctx.fill(); ctx.restore();
+      rr(wx-52,wy-cell*1.55+bob,104,26,8,"rgba(30,2,10,0.92)","rgba(255,82,82,0.95)");
+      text("WARDEN",wx,wy-cell*1.55+13+bob,15,"#ff8a8a","center");
+    }
+    if(wd<=7&&state.screen==="play"){
+      const a=0.10+0.08*Math.sin(phase*6)*(8-wd)/7;
+      ctx.strokeStyle="rgba(255,40,60,"+Math.max(0.05,a)+")"; ctx.lineWidth=14;
+      ctx.strokeRect(x+7,y+7,w-14,h-14);
+    }
   }
   /* exit: always marked */
   const ex=ox+(maze.exit%maze.w+0.5)*cell, ey=oy+(((maze.exit/maze.w)|0)+0.5)*cell;
@@ -755,24 +883,29 @@ function drawMazePanel(x,y,w,h,opts){
     ctx.strokeStyle="rgba(255,107,107,"+(0.75-0.45*((phase*0.55+i*0.5)%1))+")";
     ctx.lineWidth=2; ctx.beginPath(); ctx.arc(ex,ey,rr2,0,7); ctx.stroke();
   }
-  text("EXIT",ex,ey,Math.max(10,cell*0.34),"#fff","center");
+  rr(ex-42,ey-16,84,32,9,"rgba(80,8,18,0.92)","rgba(255,107,107,0.95)");
+  text("EXIT →",ex,ey,18,"#fff","center");
   /* torch glow + player */
-  const plx=ox+(px+0.5)*cell, ply=oy+(py+0.5)*cell;
+  let plx=ox+(px+0.5)*cell, ply=oy+(py+0.5)*cell;
+  if(state.anim&&state.anim.t<1){ const a=state.anim, e=1-Math.pow(1-a.t,3);
+    plx=ox+(((a.from%maze.w)+((a.to%maze.w)-(a.from%maze.w))*e)+0.5)*cell;
+    ply=oy+((((a.from/maze.w)|0)+(((a.to/maze.w)|0)-((a.from/maze.w)|0))*e)+0.5)*cell;
+    if(!shotMode)a.t=Math.min(1,a.t+0.16); }
   const tg=ctx.createRadialGradient(plx,ply,2,plx,ply,cell*(level().torch+1.2));
   tg.addColorStop(0,"rgba(255,179,71,0.34)"); tg.addColorStop(1,"rgba(255,179,71,0)");
   ctx.fillStyle=tg; ctx.beginPath(); ctx.arc(plx,ply,cell*(level().torch+1.2),0,7); ctx.fill();
   if (state.pulseAnim){
     const t=state.pulseAnim.t, r=cell*state.pulseAnim.radius*(0.25+0.75*t);
     const shock=ctx.createRadialGradient(plx,ply,2,plx,ply,r);
-    shock.addColorStop(0,"rgba(234,246,255,0.42)"); shock.addColorStop(0.55,"rgba(77,208,225,0.20)");
-    shock.addColorStop(0.88,"rgba(77,208,225,0.34)"); shock.addColorStop(1,"rgba(77,208,225,0)");
+    shock.addColorStop(0,"rgba(234,246,255,0.07)"); shock.addColorStop(0.55,"rgba(77,208,225,0.04)");
+    shock.addColorStop(0.88,"rgba(77,208,225,0.22)"); shock.addColorStop(1,"rgba(77,208,225,0)");
     ctx.fillStyle=shock; ctx.beginPath(); ctx.arc(plx,ply,r,0,7); ctx.fill();
     ctx.strokeStyle="rgba(234,246,255,0.55)"; ctx.lineWidth=2;
     for(let i=0;i<12;i++){const a=i*Math.PI/6+0.3;ctx.beginPath();
       ctx.moveTo(plx+Math.cos(a)*r*0.72,ply+Math.sin(a)*r*0.72);
       ctx.lineTo(plx+Math.cos(a)*r*1.04,ply+Math.sin(a)*r*1.04);ctx.stroke();}
     ctx.shadowColor=COL.cyan; ctx.shadowBlur=18;
-    ctx.strokeStyle="rgba(160,240,255,"+(1-0.35*t)+")"; ctx.lineWidth=8;
+    ctx.strokeStyle="rgba(160,240,255,"+(1-0.35*t)+")"; ctx.lineWidth=5;
     ctx.beginPath(); ctx.arc(plx,ply,r,0,7); ctx.stroke();
     ctx.strokeStyle="rgba(77,208,225,0.75)"; ctx.lineWidth=4;
     ctx.beginPath(); ctx.arc(plx,ply,r*0.68,0,7); ctx.stroke();
@@ -792,19 +925,21 @@ function drawMazePanel(x,y,w,h,opts){
     ctx.lineTo(fx-Math.cos(ang+0.42)*cell*0.42,fy-Math.sin(ang+0.42)*cell*0.42);
     ctx.closePath(); ctx.fill();
   }
-  ctx.fillStyle=COL.amber; ctx.beginPath(); ctx.arc(plx,ply,cell*0.30,0,7); ctx.fill();
-  ctx.fillStyle="#5a3200"; ctx.beginPath(); ctx.arc(plx,ply,cell*0.14,0,7); ctx.fill();
-  rr(plx-21,ply-cell*0.92,42,18,7,"rgba(6,18,28,0.88)","rgba(255,179,71,0.8)");
-  text("YOU",plx,ply-cell*0.92+9,10.5,COL.amber,"center");
-  rr(x+186,y+12,500,28,8,"rgba(6,18,28,0.82)","rgba(77,208,225,0.55)");
-  text("LIVING MAP  dark unknown → dim revealed → green explored · magenta dashed = believed route",x+198,y+26,12,COL.ink,"left","normal");
+  ctx.save(); ctx.shadowColor=COL.amber; ctx.shadowBlur=16;
+  ctx.fillStyle=COL.amber; ctx.beginPath(); ctx.arc(plx,ply,cell*0.47,0,7); ctx.fill(); ctx.restore();
+  ctx.fillStyle="#fff7e0"; ctx.beginPath(); ctx.arc(plx,ply,cell*0.23,0,7); ctx.fill();
+  ctx.fillStyle="#5a3200"; ctx.beginPath(); ctx.arc(plx,ply,cell*0.08,0,7); ctx.fill();
+  rr(plx-30,ply-cell*1.25,60,24,8,"rgba(6,18,28,0.92)","rgba(255,179,71,0.95)");
+  text("YOU",plx,ply-cell*1.25+12,14,COL.amber,"center");
+  if(state.flash>0&&!shotMode){ ctx.fillStyle="rgba(255,30,50,"+(0.28*state.flash)+")";
+    ctx.fillRect(x,y,w,h); state.flash=Math.max(0,state.flash-0.03); }
   if(state.toolFx&&!shotMode){ state.toolFx.t+=0.016; if(state.toolFx.t>1.6)state.toolFx=null; }
   ctx.restore();
 }
 function drawMinimap(x,y,w,h){
   const maze=state.maze; if(!maze)return;
   rr(x,y,w,h,12,COL.panel,"#2c5a78");
-  text("3 · PROVE — your living map, scored at EXIT",x+14,y+20,15,COL.gold,"left");
+  text("YOUR MAP · 20 PTS AT EXIT",x+14,y+20,16,COL.gold,"left");
   const cell=Math.min((w-20)/maze.w,(h-72)/maze.h);
   const ox=x+(w-cell*maze.w)/2, oy=y+36+(h-72-cell*maze.h)/2;
   state._mapGeom={ox,oy,cell};
@@ -831,70 +966,86 @@ function drawMinimap(x,y,w,h){
   text("★",ex,ey,Math.max(13,cell*0.9),COL.coral,"center");
   const px=ox+(state.player%maze.w+0.5)*cell,py=oy+(((state.player/maze.w)|0)+0.5)*cell;
   ctx.fillStyle=COL.amber;ctx.beginPath();ctx.arc(px,py,Math.max(3,cell*0.3),0,7);ctx.fill();
-  text("★ EXIT · magenta believed route "+state.route.length+" cells · notes "+Object.keys(state.annotations).length+" · dark = not yet revealed",
-    x+w/2,y+h-13,12,COL.muted,"center","normal");
+  if(state.warden>=0&&state.knownDim.has(state.warden)){
+    const wx=ox+(state.warden%maze.w+0.5)*cell,wy=oy+(((state.warden/maze.w)|0)+0.5)*cell;
+    ctx.fillStyle="#ff3838";ctx.beginPath();ctx.arc(wx,wy,Math.max(4,cell*0.34),0,7);ctx.fill(); }
+  text("pink route "+state.route.length+" · notes "+Object.keys(state.annotations).length+" · ★ EXIT · ● Warden",
+    x+w/2,y+h-13,12.5,COL.muted,"center","normal");
 }
 function hudRow(y){
-  const t=fmtTime(elapsedNow());
-  text("GOAL: EXIT  ·  "+t+"  ·  "+state.steps+" steps  ·  "+level().name+" · "+gen().name+"  ·  seed "+state.seed,
-    14,y,13.5,"#c7dcea","left","normal");
-  text("target "+fmtTime(level().parTime)+" · shortest "+(state.maze?state.maze.metrics.solutionLength:"–"),
-    792,y,12.5,COL.muted,"right","normal");
+  text("EXIT →   "+fmtTime(elapsedNow())+"   ·   "+state.steps+" steps   ·   "+level().name+" · "+gen().name,
+    14,y,15,"#c7dcea","left","normal");
+  text("shortest "+(state.maze?state.maze.metrics.solutionLength:"–")+" · target "+fmtTime(level().parTime),
+    940,y,13,COL.muted,"right","normal");
+}
+function threatCard(x,y,w,h){
+  const wd=wardenDist(), danger=wd<=7, warn=wd<=11;
+  rr(x,y,w,h,14,danger?"#420a16":"#10293d",danger?"#ff5252":(warn?"#ffb347":"#2c5a78"));
+  text(danger?"⚠ THE WARDEN":"THE WARDEN",x+16,y+28,23,danger?"#ff9a9a":COL.ink,"left");
+  text(phaseInfo().name+" · pulse calls it closer",x+16,y+56,13,COL.muted,"left","normal");
+  text("♥".repeat(Math.max(0,state.hearts))+"♡".repeat(Math.max(0,3-state.hearts)),x+16,y+82,22,"#ff6b81","left");
+  text("◆ "+state.shardsGot+"/3",x+92,y+82,16,COL.gold,"left");
+  text(wd+"",x+w-58,y+42,54,danger?"#ff5252":(warn?COL.amber:COL.cyan),"center");
+  text("steps away",x+w-58,y+78,13,COL.muted,"center","normal");
+  const frac=Math.max(0,Math.min(1,1-wd/18));
+  rr(x+16,y+h-16,w-32,7,4,"#0a1c2a");
+  rr(x+16,y+h-16,(w-32)*frac,7,4,danger?"#ff3838":(warn?COL.amber:COL.cyan));
 }
 function toolPanel(x,y,w){
-  text("1 · EXPLORE — reveal the dark, price shown first",x,y+12,15,COL.gold,"left");
-  const defs=[["pulse","Echo Pulse","SPACE",usePulse],["hint","Route Hint","H",useHint],["flare","Exit Flare","F",useFlare]];
+  text("EXPLORE",x,y+10,16,COL.gold,"left");
+  text("spent −"+state.penalty,x+w,y+10,12.5,COL.coral,"right","normal");
+  const defs=[["pulse","◉ PULSE","SPACE",usePulse],["hint","➤ HINT","H",useHint],["flare","★ FLARE","F",useFlare]];
   defs.forEach((d,i)=>{
     const t=level().tools[d[0]], bx=x+i*((w-16)/3+8), bw=(w-16)/3;
     const active=state.toolFx&&state.toolFx.kind===d[0];
-    button(bx,y+26,bw,72,"",d[3],{disabled:state.charges[d[0]]<=0,onDisabled:d[3],active});
-    text(d[1],bx+bw/2,y+41,15,active?COL.mint:COL.ink,"center");
-    text(CFG.tools[i].benefit,bx+bw/2,y+59,12,COL.cyan,"center","normal");
-    text(state.charges[d[0]]+" left · −"+t.cost+" pts · ["+d[2]+"]",bx+bw/2,y+79,12,COL.amber,"center");
+    button(bx,y+22,bw,64,"",d[3],{disabled:state.charges[d[0]]<=0,onDisabled:d[3],active});
+    text(d[1],bx+bw/2,y+38,14.5,active?COL.mint:COL.ink,"center");
+    text(["reveal dark","true steps","mark EXIT"][i],bx+bw/2,y+56,11.5,COL.cyan,"center","normal");
+    text(state.charges[d[0]]+" left · −"+t.cost,bx+bw/2,y+74,12.5,COL.amber,"center");
   });
-  text("tool points spent: −"+state.penalty+" pts",x,y+110,13,COL.coral,"left");
 }
 function modePanel(x,y,w){
-  text("2 · MARK — note what you learn, draw your route",x,y+12,15,COL.gold,"left");
-  const modes=[["move","Move",""],["safe","S","safe route"],["dead","X","dead end"],["junction","J","crossroads"],["route","Draw","your route"]];
+  text("MARK YOUR MAP",x,y+10,16,COL.gold,"left");
+  const modes=[["move","Move",""],["safe","S","safe"],["dead","X","dead end"],["junction","J","crossroads"],["route","Draw","route"]];
   modes.forEach((m,i)=>{
     const bw=(w-32)/5, bx=x+i*(bw+8);
-    button(bx,y+26,bw,42,"",()=>setMode(m[0]),{active:state.mode===m[0],size:13});
+    button(bx,y+22,bw,42,"",()=>setMode(m[0]),{active:state.mode===m[0],size:13});
     const a=CFG.annotations.find(v=>v.id===m[0]);
-    text(m[1],bx+bw/2,y+40,15,a?a.color:COL.ink,"center");
-    if(m[2])text(m[2],bx+bw/2,y+57,12,COL.muted,"center","normal");
+    text(m[1],bx+bw/2,y+37,15,a?a.color:COL.ink,"center");
+    if(m[2])text(m[2],bx+bw/2,y+54,11,COL.muted,"center","normal");
   });
-  button(x,y+76,132,34,"Clear route",()=>{state.route=[];state.routeSet=new Set();state.message="Believed route cleared.";},{size:13});
-  button(x+140,y+76,132,34,"Clear notes",()=>{state.annotations={};state.message="Map notes cleared.";},{size:13});
-  text("Your map is scored at EXIT.",x+284,y+93,12.5,COL.cyan,"left","normal");
+  button(x,y+72,(w-8)/2,32,"Clear route",()=>{state.route=[];state.routeSet=new Set();state.message="Believed route cleared.";},{size:13});
+  button(x+(w+8)/2,y+72,(w-8)/2,32,"Clear notes",()=>{state.annotations={};state.message="Map notes cleared.";},{size:13});
+  
 }
 function whatToDoNow(){
-  if (state.steps===0) return "NOW: Move to reveal the labyrinth.";
-  if (!state.used.pulse) return "NOW: Press SPACE — Echo Pulse reveals nearby corridors.";
-  if (!state.route.length) return "NOW: Mark S / X / J, then draw your believed route (mode 5).";
+  const wd=wardenDist();
+  if(wd<=8)return "NOW: RUN — the Warden is "+wd+" steps behind you!";
+  if(state.steps===0)return "NOW: Move to reveal the labyrinth.";
+  if(!state.used.pulse)return "NOW: SPACE pulses the dark open — but the Warden will hear it.";
+  if(!state.route.length)return "NOW: Mark S / X / J, draw your route (5), watch the Warden distance.";
   return "NOW: Reach EXIT — your map will be scored.";
 }
 function renderPlay(){
-  header(exploredPct().toFixed(1)+"%","EXPLORED · UNIQUE CELLS",true);
-  hudRow(62);
-  drawMazePanel(8,76,792,592);
-  toolPanel(812,76,460);
-  modePanel(812,196,460);
-  drawMinimap(812,314,460,354);
-  rr(8,676,792,52,10,COL.panel,"#2c5a78");
-  text(whatToDoNow(),22,692,15.5,COL.mint,"left");
-  text(state.message,22,714,13,COL.muted,"left","normal");
-  button(812,692,140,44,"Restart [R]",()=>newRun(state.seed));
-  button(962,692,140,44,"New seed [N]",()=>newRun(state.seed+1));
-  button(1112,692,160,44,"Menu [Esc]",()=>{state.screen="menu";});
-  text("Move arrows/WASD/tap · Echo SPACE · Route Hint H · Exit Flare F · modes 1 Move 2 S 3 X 4 J 5 Draw",
-    14,750,14,"#a9c9de","left","normal");
-  text("Score: speed 35 · efficient steps 25 · exploration 20 · your map 20 — tool prices shown before spending",
-    14,775,14,"#a9c9de","left","normal");
+  header(exploredPct().toFixed(1)+"%","EXPLORED",true);
+  hudRow(60);
+  drawMazePanel(8,70,932,618);
+  threatCard(952,70,320,104);
+  toolPanel(952,186,320);
+  modePanel(952,282,320);
+  drawMinimap(952,398,320,290);
+  rr(8,694,932,52,10,COL.panel,"#2c5a78");
+  text(whatToDoNow(),22,710,18,COL.mint,"left");
+  text(state.message,22,732,14.5,COL.muted,"left","normal");
+  button(952,698,102,46,"Restart",()=>newRun(state.seed),{size:14});
+  button(1062,698,102,46,"New seed",()=>newRun(state.seed+1),{size:14});
+  button(1172,698,100,46,"Menu",()=>{state.screen="menu";},{size:14});
+  text("WASD / arrows / tap move · SPACE Pulse calls the Warden · H Hint · F Flare · 1–5 mark & draw your route",
+    14,768,14,"#a9c9de","left","normal");
 }
 function renderMenu(){
   header("ECHO + MAP","REVEAL · MARK · PROVE");
-  text("Explore the dark. Your map becomes the game.",14,150,26,COL.ink,"left");
+  text("Explore the dark. Outrun the Warden. Prove your map.",14,150,26,COL.ink,"left");
   text("Echo Pulse opens the dark. Cartographer notes and your drawn route prove how well you understood it.",
     14,182,16,COL.muted,"left","normal");
   text("LEVEL — each changes the decision, not just the size",14,224,16,COL.gold,"left");
@@ -923,9 +1074,9 @@ function renderMenu(){
   text("HOW TO PLAY — goal, tools, proof",492,608,16,COL.gold,"left");
   const lines=[
     "• Goal: reach EXIT. Move with arrows/WASD or tap a neighbouring corridor.",
-    "• Echo Pulse reveals corridors. Route Hint lights true steps. Exit Flare points to EXIT.",
+    "• Echo Pulse reveals corridors — and the Warden steps toward the sound. Gold shards give +1 Pulse.",
     "• Mark S safe route, X dead end, J crossroads; draw the route you believe.",
-    "• Your score rewards speed, efficient steps, exploration and map quality; tools cost points.",
+    "• The Warden speeds up: CALM → STIRRING → HUNTING → FRENZY. Three hearts; a catch costs one.",
     "• Depth behind the run: "+CFG.feats.length+" feats, "+(CFG.levels.length*CFG.generators.length)+" boards, "+C.countedSystems().total+" counted systems."];
   lines.forEach((l,i)=>text(l,492,636+i*20,14.5,COL.ink,"left","normal"));
   const key=level().id+"|"+gen().id, best=state.best[key];
@@ -938,20 +1089,20 @@ function renderMenu(){
 function renderWin(){
   const s=state.summary;
   header(s.total+" / 1000","SCORE · GRADE "+s.grade);
-  text("EXIT REACHED — YOUR MAP SURVIVED",14,150,28,COL.mint,"left");
+  text(s.won?"EXIT REACHED — YOUR MAP SURVIVED":"CAUGHT — THE WARDEN PREVAILS",14,150,28,s.won?COL.mint:"#ff8a8a","left");
   text(level().name+" · "+gen().name+" · seed "+state.seed+" · maze quality "+s.quality+"/100",
     14,180,15,COL.muted,"left","normal");
   /* scorecard */
   rr(8,200,640,330,12,COL.panel,"#2c5a78");
   CFG.scoring.forEach((sc,i)=>{
-    const y=238+i*66, v=s.parts[sc.id];
+    const y=244+i*64, v=s.parts[sc.id];
     text(sc.name+" ("+sc.weight+")",28,y,17,COL.ink,"left");
     text(sc.note,28,y+22,12,COL.muted,"left","normal");
-    rr(300,y-13,240,26,6,"#0a1c2a");
-    rr(300,y-13,240*Math.max(0,Math.min(100,v))/100,26,6,i===3?COL.mint:COL.cyan);
-    text(Math.round(v)+"",612,y,22,COL.gold,"right");
+    rr(290,y-15,250,30,7,"#0a1c2a");
+    rr(290,y-15,250*Math.max(0,Math.min(100,v))/100,30,7,i===3?COL.mint:COL.cyan);
+    text(Math.round(v)+"",624,y,28,COL.gold,"right");
   });
-  text("tool penalty −"+s.toolPenalty+" pts  ·  grade "+s.grade+"  ·  feats "+s.featsUnlocked+"/"+CFG.feats.length,
+  text("tool penalty −"+s.toolPenalty+" pts  ·  hearts "+s.hearts+"/3  ·  shards "+s.shards+"/3  ·  grade "+s.grade+"  ·  feats "+s.featsUnlocked+"/"+CFG.feats.length,
     28,502,16,COL.amber,"left");
   /* run receipt */
   rr(664,200,608,330,12,COL.panel,"#2c5a78");
@@ -959,28 +1110,26 @@ function renderWin(){
   const rows=[
     ["Time",fmtTime(s.timeSec)+"  (target "+fmtTime(level().parTime)+")"],
     ["Steps",s.steps+"  (shortest "+s.optimalSteps+")"],
-    ["Explored unique",s.exploredPct+"%"],
     ["Map accuracy",s.accuracy+"%"],
     ["Your believed route",s.routeCells+" cells · real corridors "+Math.round(s.carto.precision*100)+"% · progress "+Math.round(s.carto.coverage*100)+"%"],
     ["Map notes",s.annotations+" placed · "+s.correctDead+" dead ends · "+s.correctJunction+" crossroads · "+s.correctSafe+" safe routes proven"],
-    ["Tools spent","Echo "+s.pulsesUsed+" · Route Hint "+s.hintsUsed+" · Exit Flare "+s.flaresUsed],
     ["Best "+level().name+"·"+gen().name, state.best[level().id+"|"+gen().id]
-      ? state.best[level().id+"|"+gen().id].total+" pts ("+state.best[level().id+"|"+gen().id].grade+")" : s.total+" pts ("+s.grade+")"]];
+      ? state.best[level().id+"|"+gen().id].total+" pts ("+state.best[level().id+"|"+gen().id].grade+")" : "— no proven win yet"]];
   rows.forEach((r,i)=>{
-    text(r[0],686,258+i*32,15,COL.muted,"left","normal");
-    text(String(r[1]),1252,258+i*32,15,COL.ink,"right");
+    text(r[0],686,266+i*40,16,COL.muted,"left","normal");
+    text(String(r[1]),1252,266+i*40,16.5,COL.ink,"right");
   });
   text("Map accuracy = 75% route (real · progress · linked) + 25% correct notes",686,508,12.5,COL.cyan,"left","normal");
   /* feats */
   text("FEATS "+s.featsUnlocked+"/"+CFG.feats.length+" proven this run",14,556,16,COL.gold,"left");
-  s.feats.forEach((f,i)=>{
-    const x=14+(i%6)*210, y=576+Math.floor(i/6)*34;
-    rr(x,y,198,28,7,f.unlocked?"#0e5a44":"#10293d",f.unlocked?COL.mint:"#2c5a78");
-    text((f.unlocked?"✓ ":"· ")+f.name,x+10,y+14,12.5,f.unlocked?COL.ink:"#7d9db3","left","normal");
+  s.feats.filter(f=>f.unlocked).slice(0,12).forEach((f,i)=>{
+    const x=14+(i%6)*210, y=576+Math.floor(i/6)*40;
+    rr(x,y,198,32,8,"#0e5a44",COL.mint);
+    text("✓ "+f.name,x+12,y+16,14,COL.ink,"left");
   });
   /* history */
   const hist=state.history.length?state.history:[{seed:state.seed,level:level().name,gen:gen().name,timeSec:s.timeSec,steps:s.steps,total:s.total,grade:s.grade}];
-  text("ATTEMPTS: "+hist.slice(0,4).map(h=>"#"+h.seed+" "+h.total+"pts "+h.grade+" "+fmtTime(h.timeSec)).join("   ·   "),
+  text("ATTEMPTS: "+hist.slice(0,3).map(h=>"#"+h.seed+" "+h.total+"pts "+h.grade+" "+fmtTime(h.timeSec)+(h.won===0?" caught":"")).join("   ·   "),
     14,726,14,COL.muted,"left","normal");
   button(14,742,300,48,"▶ Play again [Enter]",()=>newRun(state.seed+1),{size:18});
   button(328,742,260,48,"Same seed [R]",()=>newRun(state.seed));
@@ -998,7 +1147,7 @@ function renderAblation(){
   for(const [x,label,run,color] of panels){
     rr(x,206,624,420,12,COL.panel,"#2c5a78");
     text(label,x+20,234,19,color,"left");
-    const maze=run.maze, cell=Math.min(560/maze.w,270/maze.h);
+    const maze=run.maze, cell=Math.min(580/maze.w,292/maze.h);
     const ox=x+(624-cell*maze.w)/2, oy=252;
     for(let cy=0;cy<maze.h;cy++)for(let cx=0;cx<maze.w;cx++){
       const c=C.idx(maze.w,cx,cy);
@@ -1014,9 +1163,9 @@ function renderAblation(){
     }
     text("★",ox+(maze.exit%maze.w+0.5)*cell,oy+(((maze.exit/maze.w)|0)+0.5)*cell,18,COL.coral,"center");
     const s=run.summary;
-    text(s.steps+" steps",x+20,556,30,COL.gold,"left");
-    text(fmtTime(s.timeSec)+" · explored "+s.exploredPct+"% · map accuracy "+s.accuracy+"% · score "+s.total+" ("+s.grade+")",
-      x+20,592,16,COL.ink,"left","normal");
+    text(s.steps+" steps",x+20,562,38,COL.gold,"left");
+    text(fmtTime(s.timeSec)+" · map accuracy "+s.accuracy+"% · score "+s.total+" ("+s.grade+")",
+      x+20,598,17,COL.ink,"left","normal");
   }
   rr(8,642,1264,86,12,"#0e2c42","#2c5a78");
   text("Proven difference: "+a.deltaSteps+" fewer steps, "+a.deltaTime+"s faster, map accuracy "+a.withRun.summary.accuracy+
@@ -1098,7 +1247,8 @@ function dragLineTo(cell){
 canvas.addEventListener("pointerdown",e=>{
   canvas.focus();
   const pos=canvasPos(e);
-  for(const b of buttons){
+  if(e.button!==0 && state.screen!=="play")return;
+  for(const b of (e.button===0?buttons:[])){
     if(pos.x>=b.x&&pos.x<=b.x+b.w&&pos.y>=b.y&&pos.y<=b.y+b.h){
       if(!b.disabled)b.action(); else if(b.onDisabled)b.onDisabled();
       return;
@@ -1192,7 +1342,7 @@ function setupShot(kind){
     state.screen="ablation";
     return;
   }
-  newRun(state.seed);
+  state.shotSetup=true; newRun(state.seed);
   if(kind==="cover"||kind==="cartographer"){
     const bot=C.botRun(gen().id,state.levelIdx,state.seed,"explorer");
     applyBotPath(bot,kind==="cover"?0.45:0.55);
@@ -1202,7 +1352,7 @@ function setupShot(kind){
       return (deg===1&&c!==state.maze.start&&c!==state.maze.exit)||deg>=3;
     });
     const stride=Math.max(1,Math.floor(encountered.length/12));
-    encountered.filter((c,i)=>i%stride===0).slice(0,12).forEach(c=>{
+    encountered.filter((c,i)=>i%stride===0).slice(0,8).forEach(c=>{
       state.annotations[c]=C.neighbors(state.maze,c).length===1?"dead":"junction";
     });
     /* hypothesis: one believed chain, start -> here -> exit, in order */
@@ -1220,13 +1370,26 @@ function setupShot(kind){
       if(state.annotations[c]==="junction")delete state.annotations[c];
     }
     usePulse();
+    /* stage the threat honestly in-frame: Warden on the player's own
+       back-path, hunting phase, one shard already claimed */
+    let wi=Math.max(0,back.length-6);
+    for(let i=back.length-6;i>=Math.max(0,back.length-13);i--){ const c=back[i];
+      if(Math.hypot((c%state.maze.w)-(state.player%state.maze.w),
+        ((c/state.maze.w)|0)-((state.player/state.maze.w)|0))>=3.2){ wi=i; break; } }
+    state.warden=back[wi];
+    state.wardenTrail=back.slice(Math.max(0,wi-4),wi);
+    C.revealAround(state.maze,state.warden,2,state.knownDim);
+    state.phase=2; state.hearts=3; state.shardsGot=1;
+    if(state.shards.size)state.shards.delete([...state.shards][0]);
+    state.shotSetup=false;
     state.simTime=Math.round(state.steps*0.5*10)/10;
     state.mode=kind==="cartographer"?"route":"move";
     state.message=kind==="cartographer"
       ?"Cartographer at work: S/X/J notes placed, believed route drawn, Echo Pulse ring revealing corridors."
-       :"The labyrinth is opening: Echo ring revealed corridors; magenta dashes are your believed route to EXIT.";
+       :"Pulse revealed your route — and woke the Warden behind you. Run for EXIT.";
     state.screen="play";
   }else if(kind==="scorecard"){
+    state.shotSetup=true;
     const strat=C.botRun(gen().id,state.levelIdx,state.seed,"strategist");
     state.route=strat.route; state.routeSet=new Set(strat.route);
     state.annotations={...strat.annotations};
@@ -1248,6 +1411,7 @@ function setupShot(kind){
     });
     state.history.unshift({seed:state.seed,level:level().name,gen:gen().name,
       timeSec:state.summary.timeSec,steps:state.summary.steps,total:state.summary.total,grade:state.summary.grade});
+    state.shotSetup=false;
   }
 }
 loadLocal();
